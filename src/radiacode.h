@@ -56,7 +56,7 @@ public:
     void startManualScan(uint32_t durMs);
     bool isManualScanComplete() const;
     bool isManualScanActive()   const;
-    const std::vector<ScanResult>& getScanResults() const;
+    std::vector<ScanResult> getScanResults() const;
     bool connectTo(const std::string& address);
     bool connectTo(const std::string& address, uint8_t addrType);
     void cancelManualScan();

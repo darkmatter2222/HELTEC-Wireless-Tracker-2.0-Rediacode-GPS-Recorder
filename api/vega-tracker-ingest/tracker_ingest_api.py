@@ -49,6 +49,8 @@ import glob
 import io
 import logging
 import math as _math
+import hashlib
+import hmac
 import os
 import shutil
 import subprocess
@@ -696,11 +698,15 @@ def _bulk_insert(collection, docs):
     except BulkWriteError as bwe:
         # pymongo 4: details is the raw write result; writeErrors is the list
         # of per-doc errors ({'index': n, 'code': 11000, ...}).
+        if not bwe.details or bwe.details.get("writeConcernErrors") or not bwe.details.get("writeErrors"):
+            raise
         dups = 0
         for err in bwe.details.get("writeErrors", []):
             if (err.get("code") or 0) != 11000:
                 raise
             dups += 1
+        if bwe.details.get("nInserted") != len(docs) - dups:
+            raise
         return len(docs) - dups, dups
 
 
@@ -1704,6 +1710,59 @@ def admin_daily_stats(days: int = 90, tz: str = "America/New_York"):
     return list(app.state.uploads.aggregate(pipeline))
 
 
+def _checked_chunk(body, digest, tracker, docs, rejected):
+    """Only the opt-in receipt protocol enforces the complete tracker schema."""
+    if not tracker or not hmac.compare_digest(hashlib.sha256(body).hexdigest(), digest):
+        raise HTTPException(400, "missing tracker or digest mismatch")
+    if rejected or not body.endswith(b"\n") or b"\x00" in body:
+        raise HTTPException(422, "rejected rows or incomplete chunk")
+    try:
+        lines = body.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise HTTPException(422, "invalid UTF-8") from exc
+    header = ("timestampMs,uSvPerHour,cps,latitude,longitude,deviceId,"
+              "speedKph,bearingDeg,altitudeM,hdop,event,accuracyM")
+    if lines and lines[0] == header:
+        lines = lines[1:]
+    if len(lines) != len(docs):
+        raise HTTPException(422, "unexpected row count")
+    stamps = set()
+    for line, doc in zip(lines, docs):
+        cols = line.split(",")
+        ts = doc["timestampMs"]
+        if (len(cols) != 12 or not cols[0].isdigit() or ts in stamps
+                or ts > int(time.time() * 1000) + 86400000
+                or not doc.get("deviceId")):
+            raise HTTPException(422, "invalid or repeated sample identity")
+        stamps.add(ts)
+        event = doc.get("event")
+        if event:
+            if event not in ("GPS_LOST", "GPS_REGAINED") or any(cols[1:5] + cols[6:10] + cols[11:]):
+                raise HTTPException(422, "invalid transition")
+        elif (any(doc.get(k) is None for k in ("latitude", "longitude", "uSvPerHour", "cps"))
+              or abs(doc["latitude"]) > 90 or abs(doc["longitude"]) > 180):
+            raise HTTPException(422, "invalid observation")
+        for i in (1, 2, 3, 4, 6, 7, 8, 9, 11):
+            if cols[i]:
+                value = _safe_float(cols[i])
+                if value is None or not _math.isfinite(value):
+                    raise HTTPException(422, "invalid number")
+
+
+def _confirm_chunk(collection, session, docs):
+    # A unique-index collision is only a retry when the stored payload matches.
+    expected = {d["timestampMs"]: d for d in docs}
+    stored = collection.find({"sessionId": session, "timestampMs": {"$in": list(expected)}})
+    for row in stored:
+        source = expected.pop(row["timestampMs"], None)
+        if source is None or any(row.get(k) != source.get(k) for k in
+                ("trackerId", "deviceId", "uSvPerHour", "cps", "latitude", "longitude",
+                 "speedKph", "bearingDeg", "altitudeM", "hdop", "accuracyM", "event")):
+            raise HTTPException(409, "conflicting stored sample")
+    if expected:
+        raise HTTPException(503, "unconfirmed rows")
+
+
 @app.post("/ingest/csv")
 async def ingest_csv(
     request: Request,
@@ -1715,7 +1774,17 @@ async def ingest_csv(
     _t0          = time.monotonic()
     client_ip    = request.client.host if request.client else ""
     username     = _extract_basic_auth_user(request.headers.get("authorization", ""))
-    body = await request.body()
+    digest = request.headers.get("x-tracker-sha256")
+    if (x_firmware or "").startswith("3.") and not digest:
+        raise HTTPException(400, "tracker digest required")
+    if digest is not None and (len(digest) != 64 or not digest.isascii()):
+        raise HTTPException(400, "invalid digest")
+    body = bytearray()
+    async for block in request.stream():
+        if len(body) + len(block) > MAX_BODY_BYTES:
+            raise HTTPException(413, "body too large")
+        body.extend(block)
+    body = bytes(body)
     if not body:
         raise HTTPException(status_code=400, detail="empty body")
     if len(body) > MAX_BODY_BYTES:
@@ -1727,6 +1796,11 @@ async def ingest_csv(
     try:
         text = body.decode("utf-8", errors="replace")
         docs, rejected = _parse_csv(text, x_session_id, x_device_id, x_tracker_id, x_firmware)
+
+        receipt = {}
+        if digest is not None:
+            _checked_chunk(body, digest, x_tracker_id, docs, rejected)
+            receipt = {"X-Tracker-Receipt": digest}
 
         if not docs and rejected > 0:
             log.error("ingest sessionId=%s ALL %d rows rejected (pre-2020 timestamps); "
@@ -1752,12 +1826,14 @@ async def ingest_csv(
                     "firstTsMs": 0,
                     "lastTsMs": 0,
                 },
-                status_code=200,
+                status_code=200, headers=receipt,
             )
         if not docs:
             raise HTTPException(status_code=400, detail="no parseable rows")
 
         inserted, duplicates = _bulk_insert(app.state.samples, docs)
+        if digest is not None:
+            _confirm_chunk(app.state.samples, x_session_id, docs)
 
         now_ms = int(time.time() * 1000)
         # first_ts/last_ts computed ONLY from the validated (>= MIN_VALID_TS_MS) docs.
@@ -1807,6 +1883,13 @@ async def ingest_csv(
             int((time.monotonic() - _t0) * 1000),
         )
 
+        # Repair totals on retry if a previous call committed rows and
+        # then failed before writing its session metadata.
+        if digest is not None and duplicates:
+            actual = app.state.samples.count_documents({"sessionId": x_session_id})
+            app.state.sessions.update_one({"sessionId": x_session_id},
+                                          {"$max": {"samples": actual}})
+
         # Record one document per upload call for the upload-history UI.
         app.state.uploads.insert_one({
             "sessionId":    x_session_id,
@@ -1823,6 +1906,7 @@ async def ingest_csv(
             "rowsDuplicate": duplicates,
             "durationMs":   int((time.monotonic() - _t0) * 1000),
             "httpStatus":   200,
+            "chunkSHA256":  digest,
         })
 
         return JSONResponse({
@@ -1834,7 +1918,7 @@ async def ingest_csv(
             "duplicates":  duplicates,
             "firstTsMs":   first_ts,
             "lastTsMs":    last_ts,
-        })
+        }, headers=receipt)
     except HTTPException:
         raise  # 400/413 payload errors must stay client errors, not 500s
     except Exception as _e:

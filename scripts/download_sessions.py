@@ -9,9 +9,9 @@ Tracker firmware commands used (see main.cpp / session_store.cpp):
     STATFS              -> [STATFS] used=... total=... pct=... sessions=N
 
 Typical use:
-    python download_sessions.py                # download AND wipe device storage (default)
+    python download_sessions.py                # copy only (default)
     python download_sessions.py --no-wipe      # download but leave sessions on device
-    python download_sessions.py --confirm      # prompt before wiping
+    python download_sessions.py --confirm      # use with --wipe to prompt before wiping
     python download_sessions.py --port COM7    # override port
     python download_sessions.py --list         # just print LS results
 
@@ -131,6 +131,8 @@ def ls(s: serial.Serial) -> list[SessionInfo]:
                 sample_bytes=int(ml.group("bytes")),
                 samples=int(ml.group("samples")),
             ))
+    if len(sessions) != int(m.group(1)):
+        raise RuntimeError("Incomplete session listing")
     return sessions
 
 
@@ -193,7 +195,7 @@ def dump_session(
             if end_re.match(text):
                 seen_end = True
                 break
-            body.extend(text.encode("utf-8"))
+            body.extend(line)
             body.extend(b"\n")
     if not seen_end:
         raise RuntimeError(f"DUMP {sid}: no [DUMP-END] within window")
@@ -203,6 +205,8 @@ def dump_session(
     while body.endswith(b"\n\n"):
         body = body[:-1]
 
+    if len(body) != expected_bytes or begin_match.group("id") != sid:
+        raise RuntimeError(f"DUMP {sid}: size or file identity mismatch")
     out_path.write_bytes(bytes(body))
 
     # Count samples: total lines minus header.
@@ -213,7 +217,7 @@ def dump_session(
     print(f"  saved {out_path.name}: {len(body):,} bytes, {samples} samples "
           f"(device reported {expected_bytes:,} bytes / {expected_samples} samples)")
     if samples != expected_samples:
-        print(f"  WARNING: sample-count mismatch ({samples} != {expected_samples})")
+        raise RuntimeError(f"sample-count mismatch ({samples} != {expected_samples})")
     return out_path, samples
 
 
@@ -239,12 +243,12 @@ def main(argv: list[str]) -> int:
     p.add_argument("--out", default=None,
                    help="output directory (default: heltec_tracker/data/sessions_dump/<ts>)")
     p.add_argument("--list", action="store_true", help="just run LS and exit")
-    # Wipe-on-download is the default so the device is always ready for more data.
+    # Removal is opt-in.
     p.add_argument("--no-wipe", dest="wipe", action="store_false",
-                   help="keep sessions on the device after download (default: wipe)")
+                   help="keep sessions on the device after download (default: keep)")
     p.add_argument("--wipe", dest="wipe", action="store_true",
-                   help="WIPE device storage after download (default behavior)")
-    p.set_defaults(wipe=True)
+                   help="WIPE device storage after verified download (opt-in)")
+    p.set_defaults(wipe=False)
     p.add_argument("--yes", action="store_true",
                    help="skip the interactive 'really wipe?' prompt")
     p.add_argument("--confirm", action="store_true",
@@ -308,9 +312,11 @@ def main(argv: list[str]) -> int:
         return 4
 
     if args.wipe:
-        # Default is wipe-without-prompting (download-then-clean).
+        if ls(s) != sessions:
+            raise RuntimeError("Session manifest changed during download; keeping files")
+        # Removal is opt-in and requires confirmation.
         # Use --confirm to force the prompt; --yes is kept for backwards compat.
-        if args.confirm and not args.yes:
+        if not args.yes:
             ans = input(f"Really wipe {len(sessions)} session(s) from device? [y/N] ").strip().lower()
             if ans not in ("y", "yes"):
                 print("Wipe cancelled.")

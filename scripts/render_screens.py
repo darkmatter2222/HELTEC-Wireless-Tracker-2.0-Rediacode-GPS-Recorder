@@ -234,7 +234,7 @@ def render_storage_uploading():
     fillrect(draw, bx + 1, by + 1, fill_w, bh - 2, COL_GREEN)
 
     field(draw, 4, 56, 156, 8, "Pending: 2", COL_AMBER, COL_BG)
-    field(draw, 4, 64, 156, 8, "Wi-Fi: uploading...", COL_GREEN, COL_BG)
+    field(draw, 4, 64, 156, 8, "Phone 8126/19308 B", COL_GREEN, COL_BG)
     field(draw, 4, 72, 156, 8, "Hold: sync now", COL_DIM, COL_BG)
     return img
 

@@ -110,7 +110,8 @@ bool SessionStore::begin() {
     fs_ = nullptr;
     backend_ = Backend::None;
     cardSizeMb_ = 0;
-    if (!mutex_) mutex_ = xSemaphoreCreateMutex();
+    if (!mutex_) mutex_ = xSemaphoreCreateRecursiveMutex();
+    if (!mutex_) { backend_ = Backend::Failed; return false; }
 
     // ---- Try SD first ------------------------------------------------------
     if (cfg::SD_ENABLED) {
@@ -166,7 +167,6 @@ bool SessionStore::begin() {
                         gSdFat.mkdir(cfg::SESSIONS_DIR);
                     }
                     refreshUsedCache_();
-                    selfHeal();
                     return true;
                 }
                 Serial.printf("[SdFat] %u Hz failed: errCode=0x%02X errData=0x%02X (attempt %u)\n",
@@ -195,9 +195,9 @@ bool SessionStore::begin() {
         digitalWrite(cfg::SD_CS_PIN, HIGH);
         // setPins on ESP32-S3 takes (clk, cmd, d0) for 1-bit mode.
         if (SD_MMC.setPins(cfg::SD_SCK_PIN, cfg::SD_MOSI_PIN, cfg::SD_MISO_PIN)) {
-            // mode=true selects 1-bit, format_if_mount_failed=true,
+            // mode=true selects 1-bit, format_if_mount_failed=false,
             // max_files=5, frequency=BOARD_MAX_SDMMC_FREQ (auto).
-            if (SD_MMC.begin("/sdmmc", true, true, SDMMC_FREQ_DEFAULT, 5)) {
+            if (SD_MMC.begin("/sdmmc", true, false, SDMMC_FREQ_DEFAULT, 5)) {
                 uint8_t cardType = SD_MMC.cardType();
                 const char* typeName = "UNKNOWN";
                 switch (cardType) {
@@ -261,17 +261,17 @@ bool SessionStore::begin() {
         }
         if (!mounted) {
             // Card may respond at SPI level but have an unreadable filesystem
-            // (unformatted, exFAT on SDXC, corrupted). Let FATFS reformat.
-            Serial.println("[SD] still failed, retrying at 400kHz with format-if-empty");
-            mounted = tryMount(400000, true);
+            // (unformatted, exFAT on SDXC, corrupted). Preserve existing data.
+            Serial.println("[SD] still failed, retrying at 400kHz without formatting");
+            mounted = tryMount(400000, false);
         }
         if (!mounted) {
-            Serial.println("[SD] retrying at 1MHz with format-if-empty");
-            mounted = tryMount(1000000, true);
+            Serial.println("[SD] retrying at 1MHz without formatting");
+            mounted = tryMount(1000000, false);
         }
         if (!mounted) {
-            Serial.println("[SD] retrying at 4MHz with format-if-empty");
-            mounted = tryMount(4000000, true);
+            Serial.println("[SD] retrying at 4MHz without formatting");
+            mounted = tryMount(4000000, false);
         }
         if (mounted) {
             uint8_t cardType = SD.cardType();
@@ -298,7 +298,6 @@ bool SessionStore::begin() {
                     SD.mkdir(cfg::SESSIONS_DIR);
                 }
                 refreshUsedCache_();
-                selfHeal();
                 return true;
             }
         } else {
@@ -325,46 +324,27 @@ bool SessionStore::begin() {
     // "spiffs" because LittleFS reuses the SPIFFS subtype on ESP-IDF). The
     // Arduino LittleFS wrapper defaults to label "spiffs" — pass our actual
     // label so the mount succeeds.
-    if (!LittleFS.begin(true, "/littlefs", 10, "littlefs")) {
-        log_e("LittleFS mount failed even after format");
+    if (!LittleFS.begin(false, "/littlefs", 10, "littlefs") ||
+        !lfsGeometryOk(LittleFS.totalBytes(), LittleFS.usedBytes())) {
+        backend_ = Backend::Failed;
+        log_e("LittleFS unavailable, preserving flash for recovery");
         return false;
-    }
-    // A mount can "succeed" with degenerate volume stats: total == 0 means the
-    // superblock yielded block_count == 0, and lfs_alloc()'s first modulo by
-    // block_count then panics with IntegerDivideByZero on the very first file
-    // open (used > total is likewise impossible). esp_littlefs.begin() only
-    // formats when the mount call itself fails, so catch it here instead:
-    // unmount, re-format, re-mount. 6160384-byte geometry rebuild takes <1 s.
-    if (!lfsGeometryOk(LittleFS.totalBytes(), LittleFS.usedBytes())) {
-        log_w("LittleFS geometry invalid (total=%u used=%u); reformatting",
-              (unsigned)LittleFS.totalBytes(), (unsigned)LittleFS.usedBytes());
-        LittleFS.end();
-        if (!LittleFS.format()) {
-            log_e("LittleFS format failed");
-            return false;
-        }
-        if (!LittleFS.begin(true, "/littlefs", 10, "littlefs")) {
-            log_e("LittleFS re-mount after format failed");
-            return false;
-        }
-        if (!lfsGeometryOk(LittleFS.totalBytes(), LittleFS.usedBytes())) {
-            log_e("LittleFS still invalid after format (total=%u used=%u)",
-                  (unsigned)LittleFS.totalBytes(), (unsigned)LittleFS.usedBytes());
-            return false;
-        }
-    }
-    if (!LittleFS.exists(cfg::SESSIONS_DIR)) {
-        LittleFS.mkdir(cfg::SESSIONS_DIR);
     }
     fs_ = &LittleFS;
     backend_ = Backend::LittleFs;
-    // Disk-capacity gate (v2.4): seed the usage cache, then heal a volume
-    // that a previous (pre-gate) fill left at/below the reserve. Must run
-    // before event_log::beginBoot() -- the log's first write is the first
-    // file open after mount, which on a full volume is exactly the commit
-    // that would ENOSPC-panic (2026-11-23 incident).
     refreshUsedCache_();
-    selfHeal();
+    // Leave room for filesystem metadata. At critical capacity even an
+    // event-log write or rename can panic the affected LittleFS version.
+    recoveryOnly_ = dgate::freeBytes(totalBytes(), usedCache_) < 65536;
+    if (recoveryOnly_) {
+        Serial.println("[STORE] RECOVERY ONLY: export over serial before maintenance");
+        return true;
+    }
+    if (!LittleFS.exists(cfg::SESSIONS_DIR) && !LittleFS.mkdir(cfg::SESSIONS_DIR)) {
+        backend_ = Backend::Failed;
+        fs_ = nullptr;
+        return false;
+    }
     return true;
 }
 
@@ -387,19 +367,20 @@ const char* SessionStore::backendName() const {
 namespace {
 struct Lock {
     SemaphoreHandle_t s_;
-    explicit Lock(SemaphoreHandle_t s) : s_(s) {
-        // v0.6.0: bounded wait (5 s) instead of portMAX_DELAY. If we genuinely
+    explicit Lock(SemaphoreHandle_t s, uint32_t waitMs = 250) : s_(s) {
+        // v0.6.0: bounded wait (250 ms by default) instead of portMAX_DELAY. If we genuinely
         // deadlock, the task watchdog will reboot us cleanly in <30 s --
         // better than blocking forever. The warning log makes any real
         // contention visible.
         if (s_) {
-            if (xSemaphoreTake(s_, pdMS_TO_TICKS(5000)) != pdTRUE) {
-                log_w("SessionStore::Lock: timeout waiting 5s for mutex; proceeding without it");
+            if (xSemaphoreTakeRecursive(s_, pdMS_TO_TICKS(waitMs)) != pdTRUE) {
+                if (waitMs) log_w("SessionStore::Lock: busy, refusing unlocked operation");
                 s_ = nullptr;  // skip Give in dtor
             }
         }
     }
-    ~Lock() { if (s_) xSemaphoreGive(s_); }
+    explicit operator bool() const { return s_ != nullptr; }
+    ~Lock() { if (s_) xSemaphoreGiveRecursive(s_); }
     Lock(const Lock&) = delete;
     Lock& operator=(const Lock&) = delete;
 };
@@ -505,9 +486,14 @@ bool SessionStore::openDayFile_(const String& dayId) {
 bool SessionStore::rotateActiveToPending_() {
     if (!recording_ || !activeId_.length()) return false;
     String oldName = activeId_ + ".csv";
-    String newName = pendingFilename(activeId_, millis());
+    uint32_t seq = millis();
+    String newName = pendingFilename(activeId_, seq++);
     String oldPath = String(cfg::SESSIONS_DIR) + "/" + oldName;
     String newPath = String(cfg::SESSIONS_DIR) + "/" + newName;
+    while (backend_ == Backend::SdFat ? gSdFat.exists(newPath.c_str()) : fs_->exists(newPath)) {
+        newName = pendingFilename(activeId_, seq++);
+        newPath = String(cfg::SESSIONS_DIR) + "/" + newName;
+    }
 
     bool ok = false;
     if (backend_ == Backend::SdFat) {
@@ -522,10 +508,12 @@ bool SessionStore::rotateActiveToPending_() {
         Serial.printf("[REC] rotate FAILED: %s -> %s\n",
                       oldPath.c_str(), newPath.c_str());
     }
-    recording_   = false;
-    activeId_    = "";
+    if (!ok) return false;
+    recording_ = false;
+    activeId_ = "";
     sampleCount_ = 0;
-    return ok;
+    refreshUsedCache_();
+    return true;
 }
 
 // Rename any non-today <day>.csv files to pending-upload state. Useful at
@@ -588,6 +576,10 @@ uint32_t SessionStore::rotateStaleDayFiles_() {
         String newName = pendingFilename(dayId, seq++);
         String oldPath = String(cfg::SESSIONS_DIR) + "/" + name;
         String newPath = String(cfg::SESSIONS_DIR) + "/" + newName;
+        while (backend_ == Backend::SdFat ? gSdFat.exists(newPath.c_str()) : fs_->exists(newPath)) {
+            newName = pendingFilename(dayId, seq++);
+            newPath = String(cfg::SESSIONS_DIR) + "/" + newName;
+        }
         bool ok;
         if (backend_ == Backend::SdFat) {
             ok = gSdFat.rename(oldPath.c_str(), newPath.c_str());
@@ -610,6 +602,7 @@ uint32_t SessionStore::rotateStaleDayFiles_() {
 bool SessionStore::resumeIfActive() {
     if (!hasUsableBackend()) return false;
     Lock lk(mutex_);
+    if (!lk || recoveryOnly_) return false;
 
     // No legacy /active.txt marker any more -- day file naming is canonical.
     // If today's day file exists we reopen it; any other stale day files
@@ -662,8 +655,10 @@ void SessionStore::append(uint32_t /*tsLow*/, uint64_t timestampMsFull,
     if (day.length() != 10) return;
 
     Lock lk(mutex_);
+    if (!lk || recoveryOnly_) return;
     event_log::markPhase("ST_APPEND");
 
+    if ((lifetimeSamples_ & 63u) == 0) refreshUsedCache_();
     // ---- Disk-reserve gate (v2.4) ---------------------------------------
     // Drop the row BEFORE opening the day file: on a near-full volume the
     // open is itself a metadata commit, and that is the operation that
@@ -695,7 +690,7 @@ void SessionStore::append(uint32_t /*tsLow*/, uint64_t timestampMsFull,
             // Day boundary crossed mid-trip. Rotate previous day's file
             // immediately so the uploader can post it without waiting.
             event_log::markPhase("ST_ROTATE_DAY");
-            rotateActiveToPending_();
+            if (!rotateActiveToPending_()) return;
         }
         event_log::markPhase("ST_OPEN_DAY");
         if (!openDayFile_(day)) {
@@ -719,13 +714,13 @@ void SessionStore::append(uint32_t /*tsLow*/, uint64_t timestampMsFull,
                        (unsigned long long)timestampMsFull,
                        uSvPerHour, cps, lat, lng, deviceId.c_str(),
                        spd, brg, alt, hdp, acc);
-    if (len <= 0) return;
+    if (len <= 0 || (size_t)len >= sizeof(line)) { log_e("invalid CSV row length"); return; }
 
     String path = pathFor(activeId_);
     if (backend_ == Backend::SdFat) {
         FsFile f = gSdFat.open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND);
         if (!f) { log_w("append: open failed"); return; }
-        f.write((const uint8_t*)line, (size_t)len);
+        if (f.write((const uint8_t*)line, (size_t)len) != (size_t)len) { log_e("short write"); f.close(); return; }
         f.close();
         usedCache_ += (size_t)len;   // disk-reserve gate (v2.4), O(1) at 1 Hz
         ++sampleCount_;
@@ -758,11 +753,7 @@ void SessionStore::append(uint32_t /*tsLow*/, uint64_t timestampMsFull,
 
 // =============================================================================
 // Public: appendEvent (v0.7.0)
-// Writes a GPS-state-transition event row. The day file must already be open
-// (i.e. at least one geo-tagged sample has been written today) -- otherwise
-// the event would not have a session to anchor to. We deliberately do NOT
-// open a day file just for an event; without any real samples there is no
-// trip to annotate.
+// A transition may begin a day file, including after a sync rotation.
 // =============================================================================
 void SessionStore::appendEvent(uint64_t timestampMsFull,
                                const char* eventTag,
@@ -776,11 +767,7 @@ void SessionStore::appendEvent(uint64_t timestampMsFull,
     if (day.length() != 10) return;
 
     Lock lk(mutex_);
-    // Only emit if a day file is already open today. If the user hasn't
-    // recorded any samples today yet, there is no trip to annotate -- the
-    // event would just create an orphan day file.
-    if (!recording_ || activeId_ != day) return;
-
+    if (!lk || recoveryOnly_) return;
     // Disk-reserve gate (v2.4), same rationale as append(): on a near-full
     // volume the open below is the commit that would ENOSPC-panic.
     if (!dgate::appendAllowed(totalBytes(), usedCache_,
@@ -789,6 +776,8 @@ void SessionStore::appendEvent(uint64_t timestampMsFull,
         return;
     }
 
+    if (recording_ && activeId_ != day && !rotateActiveToPending_()) return;
+    if (!recording_ && !openDayFile_(day)) return;
     // Schema: timestamp, uSv, cps, lat, lng, deviceId, speed, bearing, alt,
     // hdop, event, accuracyM. Numerics are 0/empty; deviceId is preserved so
     // the row can be associated with the same tracker. accuracyM trailing
@@ -797,18 +786,18 @@ void SessionStore::appendEvent(uint64_t timestampMsFull,
     int len = snprintf(line, sizeof(line), "%llu,,,,,%s,,,,,%s,\n",
                        (unsigned long long)timestampMsFull,
                        deviceId.c_str(), eventTag);
-    if (len <= 0) return;
+    if (len <= 0 || (size_t)len >= sizeof(line)) { log_e("invalid CSV row length"); return; }
 
     String path = pathFor(activeId_);
     if (backend_ == Backend::SdFat) {
         FsFile f = gSdFat.open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND);
         if (!f) { log_w("appendEvent: open failed"); return; }
-        f.write((const uint8_t*)line, (size_t)len);
+        if (f.write((const uint8_t*)line, (size_t)len) != (size_t)len) { log_e("short write"); f.close(); return; }
         f.close();
     } else if (fs_) {
         File f = fs_->open(path, "a");
         if (!f) { log_w("appendEvent: open failed"); return; }
-        f.print(line);
+        if (f.print(line) != (size_t)len) { log_e("short write"); f.close(); return; }
         f.close();
     } else {
         return;
@@ -849,57 +838,9 @@ void SessionStore::refreshUsedCache_() {
 }
 
 // =============================================================================
-// Public: disk-capacity gate (v2.4)
-//
-// The 2026-11-23 boot loop: the on-chip volume filled to 100 % during a long
-// upload outage; littlefs 2.9's ENOSPC log line divides by cfg->block_count
-// (the autodetect sentinel, 0) and panics with IntegerDivideByZero on every
-// boot. selfHeal() breaks that state by deleting the oldest pending uploads
-// until the reserve is free again; the append gate in append()/appendEvent()
-// keeps the volume from ever reaching 100 % again. Decision logic lives in
-// src/disk_gate.h (dgate::) and is pinned by test_disk_gate_native.
-// =============================================================================
-size_t SessionStore::selfHeal() {
-    const size_t total = totalBytes();
-    if (total == 0) return 0;
-    size_t deleted = 0;
-    for (;;) {
-        const size_t used = usedBytes();
-        if (!dgate::selfHealNeeded(total, used, cfg::DISK_RESERVE_PCT)) break;
-        std::vector<PendingUpload> pend = listPendingUploads();
-        if (pend.empty()) {
-            // Only the active day file is left; the append gate will stop it
-            // growing. A heal cannot make progress without deleting data.
-            Serial.printf("[STORE] heal: reserve low (used=%u%%) but no "
-                          "pending files; append gate will cap growth\n",
-                          (unsigned)percentUsed());
-            break;
-        }
-        // "<day>.<bootMs>.up.csv" sorts by day first -> oldest day first.
-        std::sort(pend.begin(), pend.end(),
-                  [](const PendingUpload& a, const PendingUpload& b) {
-                      return a.filename < b.filename;
-                  });
-        const PendingUpload victim = pend.front();
-        if (!removePendingUpload(victim.filename)) {
-            Serial.printf("[STORE] heal: remove failed for %s, stopping\n",
-                          victim.filename.c_str());
-            break;
-        }
-        ++deleted;
-        refreshUsedCache_();
-        Serial.printf("[STORE] heal: deleted %s (%u B, %u%% used)\n",
-                      victim.filename.c_str(),
-                      (unsigned)victim.sizeBytes,
-                      (unsigned)percentUsed());
-    }
-    if (deleted > 0) {
-        Serial.printf("[STORE] heal: %u file(s) deleted, used=%u%% "
-                      "(reserve=%d%%)\n",
-                      (unsigned)deleted, (unsigned)percentUsed(),
-                      cfg::DISK_RESERVE_PCT);
-    }
-    return deleted;
+String SessionStore::activeId() const {
+    Lock lk(mutex_, 0); // Display metadata must never stall navigation.
+    return lk ? activeId_ : String();
 }
 
 int SessionStore::sessionCount() const {
@@ -933,9 +874,10 @@ int SessionStore::sessionCount() const {
 uint32_t SessionStore::rotateForUpload() {
     if (!hasUsableBackend()) return 0;
     Lock lk(mutex_);
+    if (!lk || recoveryOnly_) return 0;
     event_log::markPhase("ST_ROT_FOR_UP");
     if (recording_ && sampleCount_ > 0) {
-        rotateActiveToPending_();
+        if (!rotateActiveToPending_()) return 0;
     }
     rotateStaleDayFiles_();
     event_log::markPhase("ST_ROT_DONE");
@@ -943,6 +885,8 @@ uint32_t SessionStore::rotateForUpload() {
 }
 
 std::vector<SessionStore::PendingUpload> SessionStore::listPendingUploads() const {
+    Lock lk(mutex_);
+    if (!lk || recoveryOnly_) return {};
     std::vector<PendingUpload> out;
     if (backend_ == Backend::SdFat) {
         FsFile dir = gSdFat.open(cfg::SESSIONS_DIR, O_RDONLY);
@@ -986,6 +930,8 @@ std::vector<SessionStore::PendingUpload> SessionStore::listPendingUploads() cons
 }
 
 bool SessionStore::removePendingUpload(const String& filename) {
+    Lock lk(mutex_);
+    if (!lk || recoveryOnly_) return false;
     if (filename.length() == 0 || !hasUsableBackend()) return false;
     if (!isPendingFilename(filename)) return false;
     String path = String(cfg::SESSIONS_DIR) + "/" + filename;
@@ -999,7 +945,9 @@ bool SessionStore::removePendingUpload(const String& filename) {
     return ok;
 }
 
-Stream* SessionStore::openPendingUploadStream(const String& filename, size_t& outSizeBytes) {
+Stream* SessionStore::openPendingUploadStream(const String& filename, size_t& outSizeBytes, size_t offset) {
+    Lock lk(mutex_);
+    if (!lk || recoveryOnly_) return nullptr;
     if ((backend_ == Backend::LittleFs || backend_ == Backend::Sd) && fs_) {
         String path = String(cfg::SESSIONS_DIR) + "/" + filename;
         openedStreamFile_ = fs_->open(path, "r");
@@ -1008,6 +956,10 @@ Stream* SessionStore::openPendingUploadStream(const String& filename, size_t& ou
             return nullptr;
         }
         outSizeBytes = (size_t)openedStreamFile_.size();
+        if (offset && !openedStreamFile_.seek(offset)) {
+            openedStreamFile_.close();
+            return nullptr;
+        }
         return &openedStreamFile_;
     }
     return nullptr;
@@ -1204,6 +1156,7 @@ void SessionStore::dumpAll(Stream& out) const {
 uint32_t SessionStore::wipeAll() {
     if (!hasUsableBackend()) return 0;
     Lock lk(mutex_);
+    if (!lk || recoveryOnly_) return 0;
     recording_   = false;
     activeId_    = "";
     sampleCount_ = 0;
@@ -1248,6 +1201,8 @@ uint32_t SessionStore::wipeAll() {
 }
 
 bool SessionStore::removeSession(const String& id) {
+    Lock lk(mutex_);
+    if (!lk || recoveryOnly_) return false;
     if (id.length() == 0 || !hasUsableBackend()) return false;
     if (recording_ && activeId_ == id) return false;
     String path = String(cfg::SESSIONS_DIR) + "/" + id + ".csv";

@@ -1,28 +1,5 @@
-// Unit tests for the dose-NVS save decision (v0.6.0).
-//
-// Mirrors the helper in src/main.cpp:
-//   bool shouldSaveDose(current, lastSaved, msSinceLastSave,
-//                       deltaThresholdUSv, maxIntervalMs);
-//
-// Decision rule: save when |current - lastSaved| >= deltaThresholdUSv
-// OR msSinceLastSave >= maxIntervalMs.
-//
-// We replicate the algorithm here verbatim (PIO native tests do not link
-// firmware sources -- they only build the test_*_native folder).
-
 #include <unity.h>
-#include <stdint.h>
-
-static bool shouldSaveDose(float current, float lastSaved,
-                           uint32_t msSinceLastSave,
-                           float deltaThresholdUSv,
-                           uint32_t maxIntervalMs) {
-    const float diff = current - lastSaved;
-    const float absDiff = diff < 0.0f ? -diff : diff;
-    if (absDiff >= deltaThresholdUSv) return true;
-    if (msSinceLastSave >= maxIntervalMs) return true;
-    return false;
-}
+#include "../../src/dose_gate.h"
 
 void setUp(void) {}
 void tearDown(void) {}

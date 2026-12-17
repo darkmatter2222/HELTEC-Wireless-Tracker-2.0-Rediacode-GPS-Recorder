@@ -163,6 +163,7 @@ void Ui::setReading(const RadiaCode::Reading& r) {
     }
 }
 void Ui::setRadiaState(RadiaCode::State s, const String& addr) {
+    if (s != RadiaCode::State::Ready) lastReading_.valid = false;
     rcState_ = s;
     rcAddr_  = addr;
 }
@@ -223,6 +224,8 @@ void Ui::field(int idx, int x, int y, int w, int h,
 
 // ---------------------------------------------------------------------------
 void Ui::tick() {
+    if (lastReading_.valid && millis() - lastReading_.timestampMs > 5000)
+        lastReading_.valid = false;
     if (screen_ != lastDrawnScreen_) {
         tft.fillScreen(COL_BG);
         for (int i = 0; i < MAX_FIELDS; ++i) prevText_[i] = "";
@@ -432,14 +435,14 @@ void Ui::renderStorage() {
     // Hard-failure mode: SD was required and didn't mount. Show a single
     // unambiguous message so the user knows recording is disabled and the
     // device needs a power cycle. No half-measures.
-    if (store_->storageFailed()) {
+    if (store_->storageFailed() || store_->recoveryOnly()) {
         if (forceFullRedraw_) {
             tft.fillRect(0, HEADER_H, cfg::TFT_W, cfg::TFT_H - HEADER_H, COL_BG);
         }
-        field(28, 4, 14, 156, 8, "STORAGE INIT FAILED", COL_RED, COL_BG, 1);
-        field(29, 4, 26, 156, 8, "SD card not detected", COL_AMBER, COL_BG, 1);
-        field(30, 4, 40, 156, 8, "Please reboot device", COL_FG, COL_BG, 1);
-        field(31, 4, 54, 156, 8, "Check card seat / power", COL_DIM, COL_BG, 1);
+        field(28, 4, 14, 156, 8, "STORAGE RECOVERY", COL_RED, COL_BG, 1);
+        field(29, 4, 26, 156, 8, "Preserve data", COL_AMBER, COL_BG, 1);
+        field(30, 4, 40, 156, 8, "Check serial DIAG", COL_FG, COL_BG, 1);
+        field(31, 4, 54, 156, 8, "Export before repair", COL_DIM, COL_BG, 1);
         field(32, 4, 66, 156, 8, "Recording is DISABLED", COL_RED, COL_BG, 1);
         return;
     }
@@ -476,11 +479,13 @@ void Ui::renderStorage() {
     field(33, 4, 26, 156, 8, buf, COL_FG, COL_BG, 1);
 
     // Disk bar
-    const int pct = store_->percentUsed();
+    const size_t used = store_->cachedUsage();
+    const size_t total = store_->totalBytes();
+    const int pct = total ? (int)(used * 100ULL / total) : 0;
     snprintf(buf, sizeof(buf), "Disk %d%%  %lu/%luK",
              pct,
-             (unsigned long)(store_->usedBytes() / 1024),
-             (unsigned long)(store_->totalBytes() / 1024));
+             (unsigned long)(used / 1024),
+             (unsigned long)(total / 1024));
     field(34, 4, 38, 156, 8, buf, COL_DIM, COL_BG, 1);
 
     // Bar drawing: only redraw when percentage rounded changed
@@ -500,7 +505,7 @@ void Ui::renderStorage() {
     // v0.4.9: "Pending" shows files awaiting upload (total - active), colored
     // green when clean, amber when data is queued.  Replaced the old
     // "Files on disk: N" label which was confusing to users.
-    const int rawPending = (int)store_->sessionCount() - (store_->isRecording() ? 1 : 0);
+    const int rawPending = wifi_ ? (int)wifi_->queued() : 0;
     const int pending    = rawPending < 0 ? 0 : rawPending;
     snprintf(buf, sizeof(buf), "Pending: %d", pending);
     field(35, 4, 56, 156, 8, buf,
@@ -523,7 +528,9 @@ void Ui::renderStorage() {
             wifiCol = COL_AMBER;
             break;
         case WifiUploader::Phase::Posting:
-            snprintf(wifiBuf, sizeof(wifiBuf), "Wi-Fi: uploading...");
+            snprintf(wifiBuf, sizeof(wifiBuf), "%s %u/%u B",
+                     wifi_->activeNet() == WifiUploader::ActiveNet::Remote ? "Phone" : "Home",
+                     (unsigned)wifi_->ackBytes(), (unsigned)wifi_->fileBytes());
             wifiCol = COL_GREEN;
             break;
         case WifiUploader::Phase::Disconnecting:
@@ -545,7 +552,7 @@ void Ui::renderStorage() {
             const uint32_t next = wifi_->nextAttemptMs();
             const uint32_t now  = millis();
             const bool inBackoff = (ph == WifiUploader::Phase::Backoff);
-            if (next > now) {
+            if ((int32_t)(next - now) > 0) {
                 uint32_t remainMs = next - now;
                 uint32_t remainS  = (remainMs + 999) / 1000;
                 const char* prefix = inBackoff ? "Retry" : "Next sync";
@@ -571,9 +578,12 @@ void Ui::renderStorage() {
     // hint changes to the action that actually unblocks the uploader.
     if (wifi_ && wifi_->enabled()) {
         const bool gated = (wifi_->lastSkipReason() == wgate::SkipBattery);
+        const bool retry = wifi_->consecutiveFailures() && !wifi_->busy();
+        if (retry) snprintf(buf, sizeof(buf), "%s %d | Hold:sync",
+                            wifi_->result(), wifi_->lastHttpStatus());
         field(37, 4, 72, 156, 8,
-              gated ? "Charge pack to sync" : "Hold: sync now",
-              gated ? COL_AMBER : COL_DIM, COL_BG, 1);
+              gated ? "Charge pack to sync" : retry ? buf : "Hold: sync now",
+              gated || retry ? COL_AMBER : COL_DIM, COL_BG, 1);
     } else {
         field(37, 4, 72, 156, 8, "", COL_DIM, COL_BG, 1);
     }
@@ -670,8 +680,9 @@ void Ui::renderPicker() {
     const int show = total < 5 ? total : 5;
 
     char line[40];
-    for (int row = 0; row < show; ++row) {
-        const int y = HEADER_H + 1 + row * rowH;
+    const int first = blogic::pickerStart(pickerCursor_, show);
+    for (int row = first; row < first + show; ++row) {
+        const int y = HEADER_H + 1 + (row - first) * rowH;
         const bool selected = (row == pickerCursor_);
         const uint16_t bg = selected ? COL_PICK : COL_BG;
         tft.fillRect(0, y, cfg::TFT_W, rowH, bg);

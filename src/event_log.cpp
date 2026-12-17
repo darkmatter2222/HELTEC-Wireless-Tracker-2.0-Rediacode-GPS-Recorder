@@ -23,6 +23,7 @@ bool g_lastResetWasCrash = false;  // set in beginBoot(); read by main.cpp
 RTC_NOINIT_ATTR uint32_t g_rtcMagic;     // sentinel "TRKR"
 RTC_NOINIT_ATTR uint32_t g_rtcUptimeMs;  // millis() of last successful tick
 RTC_NOINIT_ATTR uint32_t g_rtcWifiFlag;  // 1 if Wi-Fi cycle was in-flight
+RTC_NOINIT_ATTR uint32_t g_ackBytes, g_fileBytes;
 RTC_NOINIT_ATTR char     g_rtcPhase[16]; // last marked phase tag
 
 constexpr uint32_t kMagic = 0x544B5252;  // 'TKRR'
@@ -60,8 +61,8 @@ void appendLineRaw(const String& line) {
     maybeRoll();
     File f = LittleFS.open(kLogPath, FILE_APPEND);
     if (!f) return;
-    f.print(line);
-    f.print('\n');
+    if (f.print(line) != line.length() || f.print('\n') != 1)
+        Serial.println("[LOG] short write");
     f.close();
 }
 
@@ -73,7 +74,7 @@ namespace event_log {
 bool ready()             { return g_ready; }
 bool wasLastResetCrash() { return g_lastResetWasCrash; }
 
-void beginBoot() {
+void beginBoot(bool writable) {
     // CRITICAL: do NOT call LittleFS.begin() here. SessionStore already
     // mounted LittleFS with a custom partition label ("littlefs"). The
     // Arduino LittleFS singleton can only mount one partition at a time,
@@ -83,7 +84,7 @@ void beginBoot() {
     // suddenly returned "no permits for creation" and the nimble_host task
     // stack-canary'd while error-handling the SessionStore append failure).
     // We trust the caller to have invoked gStore.begin() first.
-    g_ready = true;
+    g_ready = writable;
 
     const esp_reset_reason_t rr = esp_reset_reason();
     const char* rname = resetReasonName(rr);
@@ -131,11 +132,12 @@ void beginBoot() {
 
     char buf[240];
     snprintf(buf, sizeof(buf),
-             "%u,%u,BOOT,%s,raw0=%d,raw1=%d,vbatMv=%d,lastUptimeMs=%u,wifiInFlight=%u,lastPhase=%s",
+             "%u,%u,BOOT,%s,raw0=%d,raw1=%d,vbatMv=%d,lastUptimeMs=%u,wifiInFlight=%u,lastPhase=%s,ack=%u/%u",
              (unsigned)millis(), (unsigned)millis(), rname,
              rawRr0, rawRr1,
              vbatMv, (unsigned)lastUptime, (unsigned)wifiInFlight,
-             lastPhase[0] ? lastPhase : "NONE");
+             lastPhase[0] ? lastPhase : "NONE",
+             (unsigned)(wifiInFlight ? g_ackBytes : 0), (unsigned)(wifiInFlight ? g_fileBytes : 0));
     appendLineRaw(String(buf));
 
     // Also print to serial so anyone tailing sees it immediately.
@@ -144,6 +146,7 @@ void beginBoot() {
 
 void markPhase(const char* phase) {
     if (!phase) phase = "";
+    if (g_rtcWifiFlag && strncmp(phase, "WIFI_", 5) != 0) return;
     // Write directly into RTC slow memory; survives a panic on the next
     // instruction.
     size_t i = 0;
@@ -178,7 +181,14 @@ void appendEvent(const char* tag, const char* msg) {
     appendLineRaw(String(line));
 }
 
+void markUpload(size_t ack, size_t total) {
+    g_fileBytes = total;
+    g_ackBytes = ack;
+    g_rtcUptimeMs = millis();
+}
+
 void markWifiInFlight(bool inFlight) {
+    if (inFlight) markUpload(0, 0);
     g_rtcWifiFlag = inFlight ? 1u : 0u;
     // Also record the current uptime so the *next* boot can see how far we
     // got before the reset (useful for diagnosing whether the reset happens

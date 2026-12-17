@@ -6,7 +6,8 @@ derived deviceId. Cleans up after itself with a soft-delete + purge.
 """
 import json, urllib.request, urllib.parse, time, sys
 
-API = "http://192.168.86.48:8030"
+import os
+API = os.environ.get("TRACKER_TEST_API", "http://127.0.0.1:8030").rstrip("/")
 SESSION = f"SYNTH-{int(time.time())}"
 DEVICE_ID = "AABBCCDD0011"
 

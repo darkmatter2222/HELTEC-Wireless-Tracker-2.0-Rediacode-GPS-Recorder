@@ -80,6 +80,9 @@ inline int nextScreen(int cur, int count) {
 
 // The picker list has nDevices entries plus one "Cancel" row, so the modulus is
 // nDevices + 1 and the Cancel row is the last index.
+inline int pickerStart(int selected, int visible) {
+    return visible > 0 && selected >= visible ? selected - visible + 1 : 0;
+}
 inline int nextPickerCursor(int cur, int nDevices) {
     const int n = nDevices + 1;
     return (n <= 1) ? 0 : (cur + 1) % n;

@@ -30,7 +30,7 @@ namespace event_log {
 // Initialize. Reads the RTC slow-mem markers planted by the previous boot,
 // appends a boot-record line, and resets the markers for this cycle.
 // Safe to call even if LittleFS isn't ready - logs are then suppressed.
-void beginBoot();
+void beginBoot(bool writable);
 
 // Append an arbitrary one-line event. The line is auto-timestamped with
 // millis(). The message MUST NOT contain commas or newlines (they will be
@@ -39,6 +39,7 @@ void appendEvent(const char* tag, const char* msg);
 
 // RTC-memory markers. wifi_uploader uses these so a brown-out *during* the
 // connect attempt can be attributed correctly on the next boot.
+void markUpload(size_t ack, size_t total);
 void markWifiInFlight(bool inFlight);
 
 // Record a short "current phase" tag in RTC memory. The next boot will
@@ -54,7 +55,7 @@ size_t dump(Stream& out);
 // Erase the log file (and rotated old file). Used by the LOGCLEAR command.
 void clear();
 
-// True once beginBoot() has been called.
+// True once beginBoot(bool writable) has been called.
 bool ready();
 
 // True if the PREVIOUS boot ended due to a crash (PANIC, INT_WDT, TASK_WDT,

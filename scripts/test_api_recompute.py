@@ -6,7 +6,8 @@ sample in each session (deterministic ordering via the new explicit $sort).
 """
 import json, urllib.request, time, sys
 
-API = "http://192.168.86.48:8030"
+import os
+API = os.environ.get("TRACKER_TEST_API", "http://127.0.0.1:8030").rstrip("/")
 
 # Two sessions with different identity fields in the LAST row vs earlier rows.
 # Without the explicit $sort the result of $last is unpredictable, so we

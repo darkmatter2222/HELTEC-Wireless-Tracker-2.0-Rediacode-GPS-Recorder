@@ -10,6 +10,9 @@
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <Preferences.h>
+#include <atomic>
+#include "delivery.h"
+#include "dose_gate.h"
 #include "config.h"
 #include "button.h"
 #include "event_log.h"
@@ -31,8 +34,7 @@ WifiUploader  gWifi;
 // ---------------------------------------------------------------------------
 // Cumulative trip dose accumulator (v0.5.0)
 // Integrates uSv/hr * dt to produce total µSv since last user reset.
-// Persisted to NVS every DOSE_NVS_SAVE_INTERVAL_MS so a crash loses at most
-// that much accumulation rather than the entire trip total.
+// Check every 30s and persist the delta or checkpoint at the five-minute ceiling.
 float    gTripDoseMicroSv   = 0.0f;
 float    gLastSavedDoseUSv  = 0.0f;  // most recent value actually written to NVS
 uint32_t gLastDoseMs        = 0;     // millis() of most recent sample intake
@@ -48,21 +50,13 @@ static void loadDoseFromNvs() {
 }
 static void saveDoseToNvs() {
     Preferences p;
-    p.begin("dose", false);
-    p.putFloat("usv", gTripDoseMicroSv);
+    if (!p.begin("dose", false) || p.putFloat("usv", gTripDoseMicroSv) != sizeof(float)) {
+        Serial.println("[DOSE] checkpoint failed");
+        return;
+    }
+    gLastDoseSaveMs = millis();
     p.end();
     gLastSavedDoseUSv = gTripDoseMicroSv;
-}
-// Pure decision helper (also called from the unit test). Returns true if
-// the running dose should be flushed to NVS. Two conditions: change
-// exceeds delta threshold, OR safety-ceiling interval elapsed.
-bool shouldSaveDose(float current, float lastSaved, uint32_t msSinceLastSave,
-                    float deltaThresholdUSv, uint32_t maxIntervalMs) {
-    const float diff = current - lastSaved;
-    const float absDiff = diff < 0.0f ? -diff : diff;
-    if (absDiff >= deltaThresholdUSv) return true;
-    if (msSinceLastSave >= maxIntervalMs) return true;
-    return false;
 }
 static void resetDose() {
     Serial.printf("[DOSE] reset by user (was %.4f uSv)\n", gTripDoseMicroSv);
@@ -71,23 +65,87 @@ static void resetDose() {
     saveDoseToNvs();
 }
 
-// Pending sample queue. The BLE notification callback runs on the NimBLE
-// host task (Core 0) which has a small stack; doing LittleFS open/write/close
-// directly there overflowed the stack and panicked ("Stack canary watchpoint
-// triggered (nimble_host)") right after the first GPS fix. The callback now
-// just snapshots GPS+reading into this slot; the main Arduino loop (Core 1)
-// picks it up and does the file I/O on its larger 8 KB stack.
-struct PendingSample {
-    bool      valid = false;
-    uint64_t  ts = 0;
-    float     uSv = 0.f, cps = 0.f;
-    bool      hasGps = false;
-    double    lat = 0.0, lng = 0.0;
-    String    deviceId;
-    float     speed = -1.f, bearing = -1.f, alt = -9999.f, hdop = -1.f, acc = -1.f;
+// FreeRTOS queues copy bytes. Keep their records fixed-size and non-owning.
+struct Measurement { RadiaCode::Reading reading; char id[18]; };
+struct Peer { RadiaCode::State state; char addr[18]; };
+struct Press { Button::Event event; uint32_t when; };
+struct RadioCommand { char kind; uint32_t arg; char value[65]; };
+QueueHandle_t measurements, peers, presses, commands;
+std::atomic<uint32_t> missedButtons{0}, droppedReadings{0}, worstPollMs{0};
+std::atomic<bool> scanPending{false};
+uint32_t maxDispatchMs = 0, dispatched = 0;
+Peer currentPeer{};
+bool inputWorker = false;
+
+struct WriteRecord {
+    uint64_t ts;
+    char id[18];
+    double lat, lng;
+    float dose, cps, speed, bearing, altitude, hdop, accuracy;
+    const char* event; // Only static string literals enter this queue.
 };
-portMUX_TYPE  gSampleMux = portMUX_INITIALIZER_UNLOCKED;
-PendingSample gPendingSample;
+QueueHandle_t writes = nullptr;
+std::atomic<uint32_t> writeLoss{0};
+static void enqueueWrite(const WriteRecord& row) {
+    if (!writes || xQueueSend(writes, &row, 0) != pdTRUE) ++writeLoss;
+}
+
+static void writerWorker(void*) {
+    WriteRecord row;
+    for (;;) {
+        if (xQueueReceive(writes, &row, portMAX_DELAY) != pdTRUE) continue;
+        if (row.event) {
+            gStore.appendEvent(row.ts, row.event, String(row.id));
+            continue;
+        }
+        const uint32_t count = gStore.lifetimeSamples();
+        gStore.append(0, row.ts, row.dose, row.cps, true, row.lat, row.lng,
+                      String(row.id), row.speed, row.bearing, row.altitude,
+                      row.hdop, row.accuracy);
+        if (count == gStore.lifetimeSamples()) ++writeLoss;
+    }
+}
+
+static void captureInput(void*) {
+    TickType_t wake = xTaskGetTickCount();
+    uint32_t previous = millis();
+    for (;;) {
+        const uint32_t now = millis();
+        if (now - previous > worstPollMs.load()) worstPollMs = now - previous;
+        previous = now;
+        const Press press{gButton.poll(), now};
+        if (press.event != Button::NONE && xQueueSend(presses, &press, 0) != pdTRUE)
+            ++missedButtons;
+        vTaskDelayUntil(&wake, pdMS_TO_TICKS(5));
+    }
+}
+
+static void radio(char kind, uint32_t arg = 0, const char* value = "") {
+    RadioCommand command{kind, arg, {}};
+    strlcpy(command.value, value, sizeof(command.value));
+    if (kind == 's') scanPending = true;
+    if (!commands || xQueueSend(commands, &command, 0) != pdTRUE) {
+        if (kind == 's') scanPending = false;
+        Serial.println("[BLE] command queue full");
+    }
+}
+
+static void radioWorker(void*) {
+    for (;;) {
+        RadioCommand c;
+        if (xQueueReceive(commands, &c, pdMS_TO_TICKS(5)) == pdTRUE) {
+            switch (c.kind) {
+                case 's': gRadia.startManualScan(c.arg); scanPending = false; break;
+                case 'c': gRadia.connectTo(c.value, c.arg); break;
+                case 'x': gRadia.cancelManualScan(); break;
+                case 'f': gRadia.disconnectAndForget(); gRadia.requestScan(); break;
+                case 'D': gRadia.disconnectKeepPin(); break;
+                case 't': gRadia.setNameGrabPattern(c.value); break;
+            }
+        }
+        gRadia.loop();
+    }
+}
 } // namespace
 
 // LiPo single-cell OCV-based discharge table (settled, ~20 °C, slow-to-moderate
@@ -195,9 +253,12 @@ void setup() {
     // BLE callback, etc.) will trigger a clean ESP_RST_TASK_WDT reset
     // rather than the device silently going unresponsive. The Wi-Fi
     // uploader task subscribes itself in its own taskLoop().
-    esp_task_wdt_init(cfg::TASK_WDT_TIMEOUT_S, /*panic=*/true);
-    esp_task_wdt_add(NULL);
-    Serial.printf("[BOOT] task_wdt armed: %us, panic-on-timeout\n",
+    const auto wdtInit = esp_task_wdt_init(cfg::TASK_WDT_TIMEOUT_S, true);
+    const auto wdtAdd = esp_task_wdt_add(NULL);
+    if (wdtInit != ESP_OK || wdtAdd != ESP_OK)
+        Serial.printf("[BOOT] WDT error init=%d add=%d\n", wdtInit, wdtAdd);
+    else
+        Serial.printf("[BOOT] task_wdt armed: %us, panic-on-timeout\n",
                   (unsigned)cfg::TASK_WDT_TIMEOUT_S);
 
     // Log the previous reset reason so out-of-range / brown-out / watchdog
@@ -233,6 +294,13 @@ void setup() {
     enablePeripherals();
     gButton.begin(cfg::BUTTON_PIN, cfg::BUTTON_DEBOUNCE_MS, cfg::BUTTON_LONG_PRESS_MS);
 
+    presses = xQueueCreate(16, sizeof(Press));
+    measurements = xQueueCreate(32, sizeof(Measurement));
+    peers = xQueueCreate(1, sizeof(Peer));
+    commands = xQueueCreate(8, sizeof(RadioCommand));
+    inputWorker = presses && xTaskCreatePinnedToCore(captureInput, "input", 2048,
+                                                     nullptr, 3, nullptr, 1) == pdPASS;
+    if (!inputWorker) Serial.println("[UI] input task unavailable, fallback polling");
     gUi.begin();
     gGps.begin();
 
@@ -259,59 +327,48 @@ void setup() {
     // memory markers from the previous boot, appends a BOOT record (incl.
     // reset reason + wifiInFlight flag) so we can diagnose battery
     // brown-outs that happen while the user isn't watching serial.
-    event_log::beginBoot();
+    readBatteryPercent();
+    event_log::beginBoot(gStore.canLog());
 
     // Reload the cumulative trip dose from NVS so crashes don't wipe the
     // user's accumulated total.  Done after gStore.begin() so LittleFS is
     // already mounted and the NVS partition is accessible.
     loadDoseFromNvs();
 
-    gWifi.begin(&gStore);
+    if (!gStore.storageFailed() && !gStore.recoveryOnly()) {
+        writes = xQueueCreate(24, sizeof(WriteRecord));
+        if (!writes || xTaskCreatePinnedToCore(writerWorker, "recorder", 8192,
+                                               nullptr, 1, nullptr, 1) != pdPASS) {
+            if (writes) vQueueDelete(writes);
+            writes = nullptr;
+            Serial.println("[STORE] FATAL recorder unavailable");
+        }
+        gWifi.begin(&gStore);
+    }
 
     gUi.setSources(&gGps, &gStore, &gRadia);
     gUi.setWifi(&gWifi);
     gUi.setRadiaState(RadiaCode::State::Idle, String());
 
+    if (!commands || !measurements || !peers) {
+        Serial.println("[BLE] FATAL queue allocation failed");
+        return;
+    }
     gRadia.begin(
-        // onReading
         [](const RadiaCode::Reading& r) {
-            event_log::markPhase("RC_CB");
-            gUi.setReading(r);
-
-            // Build deviceId = address w/o colons (compact)
-            String id = gRadia.peerAddress();
-            id.replace(":", "");
-
-            // CRITICAL (v0.4.4): do NOT touch the filesystem here. This
-            // callback runs on the NimBLE host task (Core 0, ~4 KB stack);
-            // LittleFS.open() during ST_OPEN_DAY consumed enough stack to
-            // trip the canary and crash on the first GPS-fixed sample. We
-            // snapshot the data into a portMUX-protected slot and let the
-            // main Arduino loop (Core 1, 8 KB stack) call gStore.append().
-            PendingSample snap;
-            snap.valid    = true;
-            snap.ts       = gGps.bestEpochMs();
-            snap.uSv      = r.uSvPerHour;
-            snap.cps      = r.cps;
-            snap.hasGps   = gGps.hasFix();
-            snap.lat      = gGps.latitude();
-            snap.lng      = gGps.longitude();
-            snap.deviceId = id;
-            snap.speed    = cfg::FIELD_SPEED_KPH   ? (float)gGps.speedKph()           : -1.f;
-            snap.bearing  = cfg::FIELD_BEARING_DEG ? (float)gGps.bearingFromHistory() : -1.f;
-            snap.alt      = cfg::FIELD_ALTITUDE_M  ? (float)gGps.altitudeMeters()     : -9999.f;
-            snap.hdop     = cfg::FIELD_HDOP        ? (float)gGps.hdop()               : -1.f;
-            snap.acc      = cfg::FIELD_ACCURACY_M  ? (float)gGps.accuracyMeters()     : -1.f;
-            portENTER_CRITICAL(&gSampleMux);
-            gPendingSample = snap;
-            portEXIT_CRITICAL(&gSampleMux);
+            Measurement m{r, {}};
+            strlcpy(m.id, gRadia.peerAddress().c_str(), sizeof(m.id));
+            if (xQueueSend(measurements, &m, 0) != pdTRUE) ++droppedReadings;
         },
-        // onState
-        [](RadiaCode::State s, const String& addr) {
-            gUi.setRadiaState(s, addr);
-            Serial.printf("[RC] state=%d addr=%s\n", (int)s, addr.c_str());
-        }
-    );
+        [](RadiaCode::State state, const String& addr) {
+            Peer peer{state, {}};
+            strlcpy(peer.addr, addr.c_str(), sizeof(peer.addr));
+            xQueueOverwrite(peers, &peer);
+            Serial.printf("[RC] state=%d addr=%s\n", (int)state, peer.addr);
+        });
+    if (xTaskCreatePinnedToCore(radioWorker, "ble_ctrl", 10240, nullptr, 1,
+                                nullptr, 1) != pdPASS)
+        Serial.println("[BLE] FATAL worker unavailable");
 
     Serial.println("Setup complete");
 }
@@ -341,6 +398,7 @@ static void handleSerialCommand(const String& line) {
         Serial.println("[CMD]           GREBAUD             - re-probe GPS bauds");
         Serial.println("[CMD]           g                   - GPS quick status");
         Serial.println("[CMD]           SYNC                - force Wi-Fi upload now");
+        Serial.println("[CMD]           DIAG / UITAP        - health snapshot / inject short press");
         Serial.println("[CMD]           WIFISTAT            - Wi-Fi uploader status");
         Serial.println("[CMD]           SDSTAT              - SD/LittleFS backend status");
         Serial.println("[CMD]           LOG                 - dump persistent event log");
@@ -424,6 +482,27 @@ static void handleSerialCommand(const String& line) {
         Serial.println("[SYNC] (running in background; check WIFISTAT)");
         return;
     }
+    if (upper == "DIAG") {
+        Serial.printf("[DIAG] fw=%s uptime=%u screen=%u input=%d events=%u lost=%u pollMax=%u dispatchMax=%u sampleDrops=%u diskDrops=%u recovery=%d stage=%s ack=%u total=%u http=%d uploaded=%u failed=%u storage=%d enabled=%d pending=%u samples=%u net=%u reason=%u gate=%d mv=%d heap=%u\n",
+                      cfg::FW_VERSION, (unsigned)millis(), (unsigned)gUi.screen(), (int)inputWorker,
+                      (unsigned)dispatched, (unsigned)missedButtons.load(),
+                      (unsigned)worstPollMs.load(), (unsigned)maxDispatchMs,
+                      (unsigned)(droppedReadings.load() + writeLoss.load()), (unsigned)gStore.droppedByDiskFull(),
+                      (int)gStore.recoveryOnly(), gWifi.result(), (unsigned)gWifi.ackBytes(),
+                      (unsigned)gWifi.fileBytes(), gWifi.lastHttpStatus(),
+                      (unsigned)gWifi.uploadedCount(), (unsigned)gWifi.failedCount(),
+                      (int)(writes != nullptr), (int)gWifi.enabled(), (unsigned)gWifi.queued(),
+                      (unsigned)gStore.sampleCount(), (unsigned)gWifi.activeNet(),
+                      (unsigned)gWifi.disconnectReason(), (int)gWifi.vbatGateOpen(),
+                      (int)(trackerLastVbat() * 1000), (unsigned)ESP.getFreeHeap());
+        return;
+    }
+    if (upper == "UITAP") {
+        const Press p{Button::SHORT_PRESS, millis()};
+        Serial.println(inputWorker && xQueueSend(presses, &p, 0) == pdTRUE ?
+                       "[UITAP] queued" : "[UITAP] busy");
+        return;
+    }
     if (upper == "WIFISTAT") {
         const char* netStr = "none";
         switch (gWifi.activeNet()) {
@@ -475,6 +554,10 @@ static void handleSerialCommand(const String& line) {
         return;
     }
     if (upper.startsWith("WIPE")) {
+        if (gWifi.busy() || gStore.recoveryOnly()) {
+            Serial.println("[WIPE-ABORT] busy or recovery only");
+            return;
+        }
         // Require the user to pass the current session count as a guard
         // against accidental invocation. `WIPE 0` will clear an empty fs;
         // `WIPE` (no arg) prints help.
@@ -505,7 +588,7 @@ static void handleSerialCommand(const String& line) {
             if (secs > 0 && secs < 600) ms = (uint32_t)secs * 1000;
         }
         Serial.printf("[CMD] starting manual scan (%ums)\n", (unsigned)ms);
-        gRadia.startManualScan(ms);
+        radio('s', ms);
         gManualScanArmedSerial = true;
         return;
     }
@@ -535,7 +618,7 @@ static void handleSerialCommand(const String& line) {
             std::string saddr(addr.c_str());
             Serial.printf("[CMD] connecting to raw %s type=%u\n",
                           saddr.c_str(), (unsigned)aType);
-            gRadia.connectTo(saddr, aType);
+            radio('c', aType, saddr.c_str());
             return;
         }
         int idx = args.toInt();
@@ -547,23 +630,22 @@ static void handleSerialCommand(const String& line) {
         const auto& r = rs[idx];
         Serial.printf("[CMD] connecting to [%d] %s type=%u name='%s'\n",
                       idx, r.address.c_str(), (unsigned)r.addrType, r.name.c_str());
-        gRadia.connectTo(r.address, r.addrType);
+        radio('c', r.addrType, r.address.c_str());
         return;
     }
     if (c == 'x') {
         Serial.println("[CMD] cancel scan / disconnect");
-        gRadia.cancelManualScan();
+        radio('x');
         return;
     }
     if (c == 'f') {
         Serial.println("[CMD] forget peer + rescan");
-        gRadia.disconnectAndForget();
-        gRadia.requestScan();
+        radio('f');
         return;
     }
     if (c == 'D') {
         Serial.println("[CMD] disconnect (keep pin)");
-        gRadia.disconnectKeepPin();
+        radio('D');
         return;
     }
     if (c == 't') {
@@ -571,7 +653,7 @@ static void handleSerialCommand(const String& line) {
         // t                -> clear grab pattern
         String pat = (line.length() > 2) ? line.substring(2) : String();
         pat.trim();
-        gRadia.setNameGrabPattern(std::string(pat.c_str()));
+        radio('t', 0, pat.c_str());
         if (pat.length()) Serial.printf("[CMD] auto-grab armed for name~='%s'\n", pat.c_str());
         else              Serial.println("[CMD] auto-grab cleared");
         return;
@@ -628,27 +710,17 @@ void loop() {
     pollSerialCommands();
     gGps.update();
 
-    // GPS baud-rate self-healing: the begin() baud probe can false-positive at
-    // 9600 baud when the GPS module is actually sending at 115200 (UART baud
-    // aliasing makes some 115200 frames look like valid start bits at 9600).
-    // If bytes are flowing but TinyGPS++ has never decoded a valid sentence
-    // after 15 seconds, re-run the probe — the GPS is definitely active by
-    // then and the 115200 probe will win immediately.
-    {
-        static uint32_t gpsBaudHealAt = 0;
-        if (gGps.passedChecksum() > 0) {
-            gpsBaudHealAt = 0;  // NMEA flowing correctly; cancel watchdog
-        } else if (gGps.bytesIn() > 2000) {
-            if (gpsBaudHealAt == 0) gpsBaudHealAt = millis() + 15000;
-            else if ((int32_t)(millis() - gpsBaudHealAt) >= 0) {
-                gpsBaudHealAt = millis() + 30000;  // retry again in 30 s
-                Serial.printf("[GPS] baud-heal: %u bytes, 0 valid NMEA; was %u baud, re-probing\n",
-                              (unsigned)gGps.bytesIn(), (unsigned)gGps.baud());
-                gGps.begin();
-            }
+    // Share a credible GNSS wall clock with TLS and the detector. Never
+    // replace a valid network clock with a stale fix.
+    if (time(nullptr) < 1700000000 && gGps.hasFix()) {
+        const uint64_t utc = gGps.bestEpochMs();
+        if (utc > 1700000000000ULL && utc < 4102444800000ULL) {
+            struct timeval tv = {(time_t)(utc / 1000), (long)((utc % 1000) * 1000)};
+            settimeofday(&tv, nullptr);
         }
     }
-    gRadia.loop();
+    if (peers && xQueueReceive(peers, &currentPeer, 0) == pdTRUE)
+        gUi.setRadiaState(currentPeer.state, String(currentPeer.addr));
     gWifi.tick();
 
     // v0.7.0: GPS fix transition tracking. When the device walks under a
@@ -662,72 +734,66 @@ void loop() {
     // (b) recording is already in progress today (no point creating an
     // orphan day file just to record "we never had a fix today").
     {
-        static bool prevHasGps = false;
-        static bool gpsInitDone = false;
-        const bool curHasGps = gGps.hasFix();
-        if (!gpsInitDone) {
-            // First observation post-boot. Normally silent (no prior state to
-            // transition from). Exception: if the previous boot ended in a
-            // crash (PANIC / INT_WDT / TASK_WDT / BROWNOUT), emit GPS_LOST +
-            // GPS_REGAINED so the viewer breaks the polyline at the crash
-            // boundary rather than drawing a straight line across it.
-            if (event_log::wasLastResetCrash() && curHasGps) {
-                const uint64_t ts = gGps.bestEpochMs();
-                if (gepoch::tsWithinGate(ts, gepoch::MIN_VALID_TS_MS) && gStore.isRecording()) {
-                    String id = gRadia.peerAddress();
-                    id.replace(":", "");
-                    gStore.appendEvent(ts, "GPS_LOST",     id);
-                    gStore.appendEvent(ts, "GPS_REGAINED", id);
-                    Serial.printf("[GPS] crash-boot gap: wrote GPS_LOST+GPS_REGAINED at %llu\n",
-                                  (unsigned long long)ts);
-                }
-            }
-            prevHasGps = curHasGps;
-            gpsInitDone = true;
-        } else if (curHasGps != prevHasGps) {
-            const uint64_t ts = gGps.bestEpochMs();
-            constexpr uint64_t MIN_VALID_TS_MS = 1577836800000ULL;
-            if (ts >= MIN_VALID_TS_MS && gStore.isRecording()) {
-                String id = gRadia.peerAddress();
-                id.replace(":", "");
-                gStore.appendEvent(ts,
-                                   curHasGps ? "GPS_REGAINED" : "GPS_LOST",
-                                   id);
-            }
-            prevHasGps = curHasGps;
+        static bool hadFix = false;
+        static bool seenFix = false;
+        const bool fix = gGps.hasFix();
+        if (fix != hadFix && seenFix && currentPeer.addr[0]) {
+            WriteRecord transition{};
+            transition.ts = gGps.bestEpochMs();
+            transition.event = fix ? "GPS_REGAINED" : "GPS_LOST";
+            String id(currentPeer.addr);
+            id.replace(":", "");
+            strlcpy(transition.id, id.c_str(), sizeof(transition.id));
+            enqueueWrite(transition);
         }
+        seenFix |= fix;
+        hadFix = fix;
     }
 
     // Drain pending sample from BLE callback. Filesystem work runs here
-    // (Core 1, main loop stack), not on the NimBLE host task.
-    PendingSample s;
-    bool have = false;
-    portENTER_CRITICAL(&gSampleMux);
-    if (gPendingSample.valid) {
-        s = gPendingSample;
-        gPendingSample.valid = false;
-        have = true;
-    }
-    portEXIT_CRITICAL(&gSampleMux);
-    if (have) {
-        event_log::markPhase("MAIN_APPEND");
-        gStore.append(0, s.ts, s.uSv, s.cps,
-                      s.hasGps, s.lat, s.lng, s.deviceId,
-                      s.speed, s.bearing, s.alt, s.hdop, s.acc);
-
-        // Integrate dose: µSv/hr × dt_ms / 3 600 000 = µSv accumulated.
-        // Cap dt to 10 s to avoid a phantom spike after a long BLE gap.
-        if (s.uSv > 0.0f) {
-            const uint32_t nowDose = millis();
-            if (gLastDoseMs > 0) {
-                const float dtMs = (float)(int32_t)(nowDose - gLastDoseMs);
-                if (dtMs > 0.0f && dtMs < 10000.0f) {
-                    gTripDoseMicroSv += s.uSv * dtMs / 3600000.0f;
-                }
+    // The writer owns append operations. The UI never waits on flash writes.
+    Measurement m;
+    if (measurements && xQueueReceive(measurements, &m, 0) == pdTRUE) {
+        const auto& r = m.reading;
+        gUi.setReading(r);
+        const uint64_t nowUtc = gGps.bestEpochMs();
+        const uint32_t age = millis() - r.timestampMs;
+        const uint64_t ts = nowUtc > age ? nowUtc - age : 0;
+        String id(m.id);
+        id.replace(":", "");
+        if (ts >= gepoch::MIN_VALID_TS_MS && age < 5000 && gGps.hasFix()) {
+            WriteRecord row{};
+            row.ts = ts;
+            strlcpy(row.id, id.c_str(), sizeof(row.id));
+            row.dose = r.uSvPerHour;
+            row.cps = r.cps;
+            row.lat = gGps.latitude();
+            row.lng = gGps.longitude();
+            row.speed = cfg::FIELD_SPEED_KPH ? gGps.speedKph() : -1.f;
+            row.bearing = cfg::FIELD_BEARING_DEG ? gGps.bearingFromHistory() : -1.f;
+            row.altitude = cfg::FIELD_ALTITUDE_M ? gGps.altitudeMeters() : -9999.f;
+            row.hdop = cfg::FIELD_HDOP ? gGps.hdop() : -1.f;
+            row.accuracy = cfg::FIELD_ACCURACY_M ? gGps.accuracyMeters() : -1.f;
+            static bool crashGap = event_log::wasLastResetCrash();
+            if (crashGap) {
+                // The writer opens the day on the first sample. Store the
+                // discontinuity before it, even if GPS took minutes to lock.
+                row.ts = ts - 2;
+                row.event = "GPS_LOST";
+                enqueueWrite(row);
+                row.ts = ts - 1;
+                row.event = "GPS_REGAINED";
+                enqueueWrite(row);
+                row.ts = ts;
+                row.event = nullptr;
+                crashGap = false;
             }
-            gLastDoseMs = nowDose;
+            enqueueWrite(row);
         }
-
+        const uint32_t dt = r.timestampMs - gLastDoseMs;
+        if (gLastDoseMs && dt < 10000 && r.uSvPerHour > 0)
+            gTripDoseMicroSv += r.uSvPerHour * dt / 3600000.f;
+        gLastDoseMs = r.timestampMs;
         event_log::markPhase("MAIN_LOOP");
     } else {
         // v0.4.7: keep the RTC uptime marker fresh even when there is no
@@ -744,13 +810,21 @@ void loop() {
     // If a manual scan was kicked off and just completed, hand the results
     // to the UI so the picker is populated.
     static bool manualScanArmed = false;
-    if (manualScanArmed && !gRadia.isManualScanActive()) {
+    if (manualScanArmed && !scanPending && !gRadia.isManualScanActive()) {
         manualScanArmed = false;
         gUi.enterPicker(gRadia.getScanResults());
     }
 
     // Button events
-    switch (gButton.poll()) {
+    Press press{Button::NONE, millis()};
+    if (inputWorker) xQueueReceive(presses, &press, 0);
+    else press.event = gButton.poll();
+    if (press.event != Button::NONE) {
+        ++dispatched;
+        const uint32_t latency = millis() - press.when;
+        if (latency > maxDispatchMs) maxDispatchMs = latency;
+    }
+    switch (press.event) {
         case Button::SHORT_PRESS:
             gUi.onShortPress();
             break;
@@ -758,10 +832,10 @@ void loop() {
             gUi.onLongPress();
             switch (gUi.lastLongAction()) {
                 // ACTION_TOGGLE_REC is gone in v0.4.0 (always-on recording).
-                // Long-press on STORAGE / GPS is a no-op now.
+                // Slow radio actions go through the worker queue.
                 case Ui::ACTION_START_PICKER:
                     Serial.println("[UI] starting RadiaCode picker scan");
-                    gRadia.startManualScan(15000);
+                    radio('s', 15000);
                     gUi.enterPicker({});      // show "Scanning..." placeholder
                     manualScanArmed = true;
                     break;
@@ -770,13 +844,13 @@ void loop() {
                     uint8_t aType = gUi.pickedAddrType();
                     Serial.printf("[UI] picker chose %s (type=%u)\n", addr.c_str(), (unsigned)aType);
                     manualScanArmed = false;
-                    gRadia.connectTo(std::string(addr.c_str()), aType);
+                    radio('c', aType, addr.c_str());
                     gUi.exitPicker();
                     break;
                 }
                 case Ui::ACTION_CANCEL_PICKER:
                     manualScanArmed = false;
-                    gRadia.cancelManualScan();
+                    radio('x');
                     gUi.exitPicker();
                     break;
                 case Ui::ACTION_RESET_DOSE:
@@ -815,14 +889,16 @@ void loop() {
     // least DOSE_NVS_DELTA_USV or the safety ceiling DOSE_NVS_MAX_INTERVAL_MS
     // has elapsed. Reduces flash wear from ~1M writes/year to a few
     // hundred/day in typical use.
-    if ((now - gLastDoseSaveMs) >= cfg::DOSE_NVS_SAVE_INTERVAL_MS) {
+    static uint32_t lastCheck = 0;
+    if ((now - lastCheck) >= cfg::DOSE_NVS_SAVE_INTERVAL_MS) {
+        lastCheck = now;
         if (shouldSaveDose(gTripDoseMicroSv, gLastSavedDoseUSv,
                            now - gLastDoseSaveMs,
                            cfg::DOSE_NVS_DELTA_USV,
                            cfg::DOSE_NVS_MAX_INTERVAL_MS)) {
             saveDoseToNvs();
         }
-        gLastDoseSaveMs = now;  // always advance the cadence anchor
+
     }
     if ((now - lastBeat) > cfg::HEARTBEAT_MS) {
         lastBeat = now;
@@ -835,7 +911,7 @@ void loop() {
                       (unsigned)gGps.bytesIn(),
                       (unsigned)(gGps.lastByteMs() ? (now - gGps.lastByteMs()) : 0),
                       (unsigned)gGps.baud(),
-                      (int)gRadia.state(),
+                      (int)currentPeer.state,
                       (int)gStore.isRecording(),
                       (unsigned)gStore.sampleCount(),
                       (unsigned)gStore.lifetimeSamples(),
@@ -843,6 +919,10 @@ void loop() {
     }
 
     gUi.setTripDose(gTripDoseMicroSv);
-    gUi.tick();
+    static uint32_t lastDraw = 0;
+    if (press.event != Button::NONE || now - lastDraw >= cfg::UI_TICK_MS) {
+        lastDraw = now;
+        gUi.tick();
+    }
     delay(2);
 }

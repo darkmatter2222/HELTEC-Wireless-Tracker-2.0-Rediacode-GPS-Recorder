@@ -1,5 +1,8 @@
 # Heltec Tracker — Agent Operating Instructions
 
+> **3.0-rc1 · hardware qualification pending** — Read the [V3 qualification and handoff](docs/QUALIFICATION.md) before flashing. Back up sessions and deploy the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
+
+
 Full technical reference for AI agents working in this repo.
 Read this **before** making any changes.
 
@@ -45,7 +48,7 @@ Commit types: `feat`, `fix`, `refactor`, `docs`, `chore`.
 
 **Never commit with a failing or ERRORED suite.** The gate is:
 
-1. `pio test -e native` → `203 test cases: 203 succeeded`
+1. `pio test -e native` → `214 test cases: 214 succeeded`
 2. `pio run -e heltec_tracker_v2` → SUCCESS (if any `src/` file changed)
 3. `pio run -e heltec_tracker_v2 -t upload --upload-port COM3`
 4. `python scripts\test_device.py --port COM3` → 0 failed (50 records)
@@ -970,7 +973,7 @@ green and the docs carry the current totals.
 
 | # | Command | Expected |
 |---|---------|----------|
-| 1 | `pio test -e native` (with the `gcc`/`g++`/`ar` wrapper dir on `PATH`) | `203 test cases: 203 succeeded` across 14 suites |
+| 1 | `pio test -e native` (with the `gcc`/`g++`/`ar` wrapper dir on `PATH`) | `214 test cases: 214 succeeded` across 15 suites |
 | 2 | `pio run -e heltec_tracker_v2` (only if any `src/` file changed) | `SUCCESS`, RAM ≈ 16.8 %, Flash ≈ 59.9 % |
 | 3 | `pio run -e heltec_tracker_v2 -t upload --upload-port COM3` | `Hard resetting via RTS pin...` |
 | 4 | `python scripts\test_device.py --port COM3` | **0 failed** out of 50 records (skips are legitimate idle states, failures are not) |
@@ -1028,10 +1031,11 @@ Every new record name belongs in the device-suite table below.
 
 ### Native unit tests (runs on host PC — no hardware required)
 
-Fourteen test suites live under `test/`:
+Fifteen test suites live under `test/`:
 
 | Suite                    | Tests | What it validates |
 |--------------------------|-------|-------------------|
+| `test_delivery_native` | 11 | Chunk boundaries, resume, receipts, retries, input timing, dose checkpoints and API fixture |
 | `test_line_count_native`         | 10    | Buffered newline-count algorithm (the O(1) fix from v0.3.4) |
 | `test_battery_native`            | 11    | LiPo voltage-to-percent interpolation table |
 | `test_csv_schema_native`         | 23    | MIN_VALID_TS_MS gate, 12-column schema, field extraction |
@@ -1074,7 +1078,7 @@ Then run all thirteen host-side suites:
 
 ```powershell
 pio test -e native
-# Expected: 203 test cases: 203 succeeded
+# Expected: 214 test cases: 214 succeeded
 ```
 
 **Gotcha**: the `$env:PATH` edit and `pio test` must be in the **same** shell

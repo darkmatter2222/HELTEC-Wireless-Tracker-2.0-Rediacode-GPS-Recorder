@@ -23,47 +23,37 @@ void GpsModule::begin() {
     // (~22 ms at 115200 baud); long BLE callbacks or flash flushes can
     // overflow it and corrupt sentences. setRxBufferSize() must be called
     // before begin() or it has no effect.
+    if (currentBaud_) gpsSerial.end();
     gpsSerial.setRxBufferSize(cfg::GPS_RX_BUFFER_BYTES);
     gpsSerial.begin(cfg::GPS_BAUD, SERIAL_8N1, cfg::GPS_RX_PIN, cfg::GPS_TX_PIN);
     currentBaud_ = cfg::GPS_BAUD;
 
-    // Probe for incoming bytes for ~600ms. If silent, sweep the fallback
-    // bauds until something shows up. UC6580 modules in some revisions
-    // come up at 9600 even though the Heltec ref defaults to 115200.
-    const uint32_t probeUntil = millis() + 600;
-    while (millis() < probeUntil) {
-        if (gpsSerial.available()) { lastByteMs_ = millis(); return; }
-        delay(10);
-    }
-
-    for (uint32_t b : cfg::GPS_FALLBACK_BAUDS) {
-        if (b == cfg::GPS_BAUD) continue;
-        log_w("GPS: silent at %u baud, trying %u...", (unsigned)currentBaud_, (unsigned)b);
-        gpsSerial.end();
-        delay(50);
-        gpsSerial.setRxBufferSize(cfg::GPS_RX_BUFFER_BYTES);
-        gpsSerial.begin(b, SERIAL_8N1, cfg::GPS_RX_PIN, cfg::GPS_TX_PIN);
-        currentBaud_ = b;
-        const uint32_t until = millis() + 600;
-        while (millis() < until) {
-            if (gpsSerial.available()) {
-                log_i("GPS: bytes flowing at %u baud", (unsigned)b);
-                lastByteMs_ = millis();
-                return;
-            }
-            delay(10);
-        }
-    }
-    log_w("GPS: no bytes seen on any baud (check VGNSS power, antenna, RX/TX wiring)");
+    lastSentenceMs_ = millis();
+    baudIndex_ = 0;
+    locked_ = false;
 }
 
 void GpsModule::update() {
     while (gpsSerial.available()) {
         const int b = gpsSerial.read();
         if (b < 0) break;
-        gps_.encode((char)b);
+        if (gps_.encode((char)b)) {
+            lastSentenceMs_ = millis();
+            locked_ = true;
+        }
         ++bytesIn_;
         lastByteMs_ = millis();
+    }
+    // Nonblocking acquisition. Valid sentences without a position still
+    // count as link health, so an indoor receiver stays on the same baud.
+    const uint32_t timeout = locked_ ? cfg::GPS_FROZEN_FIX_RECOVERY_MS : 4000;
+    if (millis() - lastSentenceMs_ >= timeout) {
+        locked_ = false;
+        lastSentenceMs_ = millis();
+        baudIndex_ = (baudIndex_ + 1) % (sizeof(cfg::GPS_FALLBACK_BAUDS) / sizeof(uint32_t));
+        currentBaud_ = cfg::GPS_FALLBACK_BAUDS[baudIndex_];
+        gpsSerial.updateBaudRate(currentBaud_);
+        Serial.printf("[GPS] checksum timeout, trying %u baud\n", (unsigned)currentBaud_);
     }
     // Push newly-decoded position into the bearing ring buffer on each new NMEA
     // sentence. isUpdated() is a plain getter (does NOT consume the flag); the

@@ -60,6 +60,9 @@ public:
     bool autoBaudIfSilent(uint32_t silenceMs);
 
 private:
+    uint32_t lastSentenceMs_ = 0;
+    size_t baudIndex_ = 0;
+    bool locked_ = false;
     TinyGPSPlus gps_;
     uint32_t    bytesIn_ = 0;
     uint32_t    lastByteMs_ = 0;

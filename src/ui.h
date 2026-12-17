@@ -37,6 +37,7 @@ public:
     void exitPicker() { screen_ = SCREEN_STATS; forceFullRedraw_ = true; }
 
     void tick();
+    Screen screen() const { return screen_; }
 
     enum LongAction : uint8_t {
         ACTION_NONE = 0,

@@ -23,7 +23,7 @@
 // upload cycle. That call atomically renames the active <day>.csv to a
 // <day>.<bootMs>.up.csv file under the same recording mutex that protects
 // append(), then forgets it. The next append() reopens a fresh <day>.csv
-// and continues without losing a single sample. On HTTP 2xx the uploader
+// and continues without losing a single sample. On verified receipt the uploader
 // deletes the rotated file. On failure the .up.csv is retried next cycle.
 // At no point are duplicate sample rows kept on the device.
 //
@@ -65,7 +65,7 @@ public:
     // True while a day file is currently open and being appended to.
     bool          isRecording() const { return recording_; }
     // Current day id ("YYYY-MM-DD") or empty string when waiting for first sample.
-    const String& activeId()    const { return activeId_; }
+    String activeId() const;
     // Rows written to the currently-open day file since the most recent rotate.
     uint32_t      sampleCount() const { return sampleCount_; }
     // Total samples written this boot (never resets on rotate/rollover).
@@ -113,13 +113,10 @@ public:
     int    percentUsed() const;
     int    sessionCount() const;   // total .csv + .up.csv files
 
-    // Disk-capacity gate (v2.4, src/disk_gate.h): delete the oldest
-    // pending .up.csv files until free space is back above
-    // cfg::DISK_RESERVE_PCT of the volume. Called from begin() after
-    // mount; returns the number of files deleted (0 = nothing to heal).
-    // Oldest = lexicographically smallest name: "<day>.<bootMs>.up.csv"
-    // sorts by day first, so days heal in chronological order.
-    size_t selfHeal();
+    // Never auto-evict unacknowledged files. Near-full media are exportable.
+    size_t cachedUsage() const { return usedCache_; }
+    bool recoveryOnly() const { return recoveryOnly_; }
+    bool canLog() const { return backend_ == Backend::LittleFs && !recoveryOnly_; }
     // Rows dropped by the append gate (disk reserve) this boot.
     uint32_t droppedByDiskFull() const { return droppedByDisk_; }
 
@@ -143,7 +140,7 @@ public:
     // Open a pending-upload file as a Stream so HTTPClient can post it
     // without buffering the whole body in heap. Returns nullptr for SdFat
     // (caller should fall back to readPendingUploadToString()).
-    Stream* openPendingUploadStream(const String& filename, size_t& outSizeBytes);
+    Stream* openPendingUploadStream(const String& filename, size_t& outSizeBytes, size_t offset = 0);
     void    closeSessionStream();
     bool    readPendingUploadToString(const String& filename, size_t maxBytes, String& out) const;
 
@@ -175,10 +172,10 @@ private:
     bool rotateActiveToPending_();             // <activeId>.csv -> <activeId>.<ms>.up.csv
     uint32_t rotateStaleDayFiles_();           // any non-today *.csv -> *.<ms>.up.csv
 
-    bool     recording_   = false;
+    volatile bool recording_ = false;
     String   activeId_;
-    uint32_t sampleCount_ = 0;
-    uint32_t lifetimeSamples_ = 0;   // monotonic since boot, never reset on rotate
+    volatile uint32_t sampleCount_ = 0;
+    volatile uint32_t lifetimeSamples_ = 0;   // monotonic since boot, never reset on rotate
     uint32_t droppedByDisk_ = 0;     // rows dropped by the disk-reserve gate (v2.4)
     // Cached used-bytes for the 1 Hz append gate: a live usedBytes() query
     // walks every file's CTZ metadata, which is too heavy per sample. The
@@ -186,7 +183,8 @@ private:
     // delete / wipe) and bumped by the written row length otherwise. It can
     // only over-estimate (mtime-tag churn), which errs toward dropping rows
     // early -- the safe direction for the ENOSPC gate.
-    size_t usedCache_ = 0;
+    volatile size_t usedCache_ = 0;
+    bool recoveryOnly_ = false;
     Backend  backend_     = Backend::None;
     fs::FS*  fs_          = nullptr;
     uint64_t cardSizeMb_  = 0;

@@ -68,3 +68,6 @@ dist/
 Thumbs.db
 *.swp
 *~
+
+# Private local qualification output
+/qualification/

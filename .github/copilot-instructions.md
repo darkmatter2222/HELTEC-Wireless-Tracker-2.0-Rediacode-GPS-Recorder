@@ -1,5 +1,8 @@
 # Copilot Session Branch Management
 
+> **3.0-rc1 · hardware qualification pending** — Read the [V3 qualification and handoff](../docs/QUALIFICATION.md) before flashing. Back up sessions and deploy the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
+
+
 These instructions apply to every Copilot Chat conversation in this repo.
 Read and follow them before doing any other work.
 
@@ -31,7 +34,7 @@ Every session must have its own dedicated git branch.
 
 | # | Command | Expected |
 |---|---------|----------|
-| 1 | `pio test -e native` | `192 test cases: 192 succeeded` across 13 suites |
+| 1 | `pio test -e native` | `214 test cases: 214 succeeded` across 15 suites |
 | 2 | `pio run -e heltec_tracker_v2` *(only if any `src/` file changed)* | `SUCCESS` (RAM ≈ 16.8 %, Flash ≈ 59.7 %) |
 | 3 | `pio run -e heltec_tracker_v2 -t upload --upload-port COM3` | `Hard resetting via RTS pin...` |
 | 4 | `python scripts\test_device.py --port COM3` | **0 failed** out of 50 records |

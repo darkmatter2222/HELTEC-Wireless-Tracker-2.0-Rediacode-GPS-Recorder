@@ -12,6 +12,11 @@
 #include "event_log.h"
 #include "session_store.h"
 #include "secrets.h"
+#include "delivery.h"
+#include "tracker_ca.h"
+#include <memory>
+#include <atomic>
+#include <mbedtls/sha256.h>
 
 // Defined in main.cpp: last sampled battery voltage (-1 until first sample).
 extern float trackerLastVbat();
@@ -26,13 +31,6 @@ String chipIdString() {
     snprintf(buf, sizeof(buf), "esp32-%02x%02x%02x%02x%02x%02x",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     return String(buf);
-}
-
-// Read the entire CSV body for a session into a String. Stops if the file
-// is larger than `maxBytes` (returns empty in that case so we don't blow
-// the heap on a runaway session).
-bool readWholeFile(SessionStore& store, const String& id, size_t maxBytes, String& out) {
-    return store.readSessionToString(id, maxBytes, out);
 }
 
 // Returns true if a non-empty SSID + non-empty URL form a complete profile.
@@ -56,7 +54,15 @@ static bool isHttpsUrl(const char* url) {
 } // namespace
 
 
+static std::atomic<uint8_t> lastReason{0};
+uint8_t WifiUploader::disconnectReason() const { return lastReason.load(); }
+
 void WifiUploader::begin(SessionStore* store) {
+    queued_ = store->listPendingUploads().size();
+    WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
+        const uint8_t reason = info.wifi_sta_disconnected.reason;
+        if (reason != WIFI_REASON_ASSOC_LEAVE) lastReason = reason;
+    }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
     store_ = store;
 
     // Feature requires at least one complete profile (SSID + URL pair).
@@ -111,7 +117,7 @@ void WifiUploader::begin(SessionStore* store) {
     BaseType_t ok = xTaskCreatePinnedToCore(
         &WifiUploader::taskTrampoline,
         "wifi_up",
-        8192,           // stack: HTTPClient + TLS-free POST is well under this
+        12288,           // stack: HTTPClient + TLS-free POST is well under this
         this,
         1,              // priority: lower than NimBLE/loop
         &task_,
@@ -154,7 +160,7 @@ void WifiUploader::taskTrampoline(void* arg) {
 void WifiUploader::taskLoop() {
     // v0.6.0: subscribe this task to the global task watchdog. Pet it once
     // per outer iteration and just before each long-blocking call.
-    esp_task_wdt_add(NULL);
+    if (esp_task_wdt_add(NULL) != ESP_OK) Serial.println("[WIFI] WDT subscription failed");
     esp_task_wdt_reset();
     // 5s post-boot grace so BLE/GPS finish coming up before we light Wi-Fi.
     // Was 15s in v0.4.1; reduced in v0.4.7 because reboots happen often
@@ -171,54 +177,16 @@ void WifiUploader::taskLoop() {
         runOnce();
         if (failedCount_ > failBefore && uploadedCount_ == okBefore) {
             ++consecutiveFailures_;
-            // v0.8.1: self-heal for lwIP pool exhaustion / heap fragmentation.
-            // After a long uptime with thousands of WiFi cycles, the lwIP pbuf
-            // pool or general heap can fragment to the point where TCP writes
-            // return EAGAIN on every attempt (observed at heap_free ~37KB after
-            // 70+ hours / 2755 cycles). A soft reboot clears all networking
-            // state and restores the pools. We only reboot if heap is genuinely
-            // low -- if heap is healthy the failures are a real server problem
-            // that a reboot cannot fix. LittleFS persists through ESP.restart()
-            // so all pending .up.csv files and the active day file are safe.
-            if (consecutiveFailures_ >= cfg::WIFI_FAIL_REBOOT_THRESHOLD) {
-                const uint32_t freeHeap = ESP.getFreeHeap();
-                if (wgate::selfHealNeeded(consecutiveFailures_, freeHeap,
-                                          cfg::WIFI_FAIL_REBOOT_THRESHOLD,
-                                          cfg::WIFI_HEAL_MIN_HEAP)) {
-                    Serial.printf("[WIFI] self-heal: %u failures + heap=%u < %u -- rebooting\n",
-                                  (unsigned)consecutiveFailures_,
-                                  (unsigned)freeHeap,
-                                  (unsigned)cfg::WIFI_HEAL_MIN_HEAP);
-                    event_log::appendEvent("REBOOT", "wifi_heal_low_heap");
-                    vTaskDelay(pdMS_TO_TICKS(2000)); // let serial flush
-                    ESP.restart();
-                } else {
-                    Serial.printf("[WIFI] %u failures but heap=%u OK -- skipping self-reboot\n",
-                                  (unsigned)consecutiveFailures_, (unsigned)freeHeap);
-                }
-            }
+            // A service outage must not reboot the recorder or lose RAM queues.
+            if (consecutiveFailures_ == cfg::WIFI_FAIL_REBOOT_THRESHOLD)
+                event_log::appendEvent("WIFI", "service unavailable, continuing recording");
         } else if (uploadedCount_ > okBefore) {
             consecutiveFailures_ = 0;
         }
-        // v0.4.7: Faster recovery. First two failures retry at the base
-        // cadence (60s). From the 3rd consecutive failure onward, ramp
-        // exponentially (60s -> 120s -> 240s -> ... cap 16 min). Previously
-        // we ramped from the 2nd failure, which made every post-boot retry
-        // take 2 min because the first two attempts after boot always fail.
-        // v2.3: the ladder itself lives in wgate:: so the native suite can
-        // assert it. Note a battery/no-pending skip changes neither counter,
-        // so it deliberately holds the current multiplier instead of ramping:
-        // a gated cycle is not a link failure.
-        const uint32_t mult = wgate::backoffMultiplier(consecutiveFailures_);
-        // v0.4.7: drain the queue. If we just made progress -- a full drain or
-        // even a partial one -- kick another cycle in 5 s instead of waiting the
-        // full 60 s. The store-side rotate is gated by "only when no pending
-        // files", so this is safe; it just lets a backlog drain quickly when the
-        // AP is finally in range. Both the ladder and this two-way choice are
-        // wgate:: functions now, so the native suite asserts the running code.
-        const uint32_t sleepMs = wgate::nextGapMs(secrets::UPLOAD_INTERVAL_MS,
-                                                  5000u, mult,
-                                                  (uploadedCount_ > okBefore) && store_);
+        const bool gated = lastSkipReason_ == wgate::SkipBattery;
+        const uint32_t mult = consecutiveFailures_ && !gated ? 2 : 1;
+        const uint32_t sleepMs = delivery::retryDelay(
+            secrets::UPLOAD_INTERVAL_MS, consecutiveFailures_, gated);
         nextAttempt_ = millis() + sleepMs;
         phase_ = (uint8_t)(mult > 1 ? Phase::Backoff : Phase::Idle);
         if (mult > 1) {
@@ -248,6 +216,7 @@ bool WifiUploader::tryConnect(const char* ssid, const char* pass,
     Serial.printf("[WIFI] trying '%s' (budget %ums)...\n", ssid,
                   (unsigned)secrets::WIFI_CONNECT_TIMEOUT_MS);
     const uint32_t start    = millis();
+    lastReason = 0;
     WiFi.begin(ssid, pass);
     const uint32_t deadline = start + secrets::WIFI_CONNECT_TIMEOUT_MS;
     while (WiFi.status() != WL_CONNECTED && (int32_t)(deadline - millis()) > 0) {
@@ -304,7 +273,7 @@ bool WifiUploader::connectWifi() {
     WiFi.disconnect(false, false);
     vTaskDelay(pdMS_TO_TICKS(wgate::CONNECT_SETTLE_MS));   // brief settle before begin()
 
-    // ---- 1. Try home profile first ----------------------------------------
+    // Prefer the last successful endpoint, starting with home.
     const bool hasHome   = hasProfile(secrets::WIFI_SSID,   secrets::INGEST_URL);
     const bool hasRemote = hasProfile(secrets::WIFI_SSID2,  secrets::INGEST_URL2);
     const int  nProfiles = (hasHome ? 1 : 0) + (hasRemote ? 1 : 0);
@@ -319,32 +288,29 @@ bool WifiUploader::connectWifi() {
 
     uint32_t elapsed  = 0;
     int      status   = 0;
-    if (hasHome) {
-        if (tryConnect(secrets::WIFI_SSID, secrets::WIFI_PASSWORD, &elapsed, &status)) {
-            activeIngestUrl_ = secrets::INGEST_URL;
-            activeNet_ = (uint8_t)ActiveNet::Home;
-            Serial.printf("[WIFI] home ok in %ums net=home\n", (unsigned)elapsed);
-            return true;
+    for (int i = 0; i < 2; ++i) {
+        const bool remote = (i == 0) == preferRemote_;
+        if (remote ? !hasRemote : !hasHome) continue;
+        if (!tryConnect(remote ? secrets::WIFI_SSID2 : secrets::WIFI_SSID,
+                        remote ? secrets::WIFI_PASSWORD2 : secrets::WIFI_PASSWORD,
+                        &elapsed, &status)) continue;
+        activeIngestUrl_ = remote ? secrets::INGEST_URL2 : secrets::INGEST_URL;
+        activeNet_ = (uint8_t)(remote ? ActiveNet::Remote : ActiveNet::Home);
+        if (remote && secrets::INGEST_USER && secrets::INGEST_USER[0]) {
+            activeIngestUser_ = secrets::INGEST_USER;
+            activeIngestPass_ = secrets::INGEST_PASS;
         }
+        preferRemote_ = remote;
+        char link[80];
+        snprintf(link, sizeof(link), "connected net=%s ms=%u rssi=%d channel=%d",
+                 remote ? "remote" : "home", (unsigned)elapsed, WiFi.RSSI(), WiFi.channel());
+        event_log::appendEvent("WIFI", link);
+        Serial.printf("[WIFI] %s ok in %ums net=%s auth=%d\n",
+                      remote ? "remote" : "home", (unsigned)elapsed,
+                      remote ? "remote" : "home", activeIngestUser_ != nullptr);
+        return true;
     }
 
-    // ---- 2. Fall back to remote (mobile hotspot) --------------------------
-    if (hasRemote) {
-        if (tryConnect(secrets::WIFI_SSID2, secrets::WIFI_PASSWORD2, &elapsed, &status)) {
-            activeIngestUrl_ = secrets::INGEST_URL2;
-            // Apply Basic Auth credentials if configured for remote endpoint.
-            if (secrets::INGEST_USER && secrets::INGEST_USER[0] != '\0') {
-                activeIngestUser_ = secrets::INGEST_USER;
-                activeIngestPass_ = secrets::INGEST_PASS;
-            }
-            activeNet_ = (uint8_t)ActiveNet::Remote;
-            Serial.printf("[WIFI] remote ok in %ums net=remote auth=%d\n",
-                          (unsigned)elapsed, activeIngestUser_ ? 1 : 0);
-            return true;
-        }
-    }
-
-    // Neither network connected -- stay in STA+disconnected (no mode change).
     WiFi.disconnect(false, false);
     return false;
 }
@@ -365,219 +331,141 @@ void WifiUploader::disconnectWifi() {
 }
 
 
-bool WifiUploader::uploadOne(const String& filename, const String& sessionId, size_t expectedBytes) {
-    // Use the URL selected when connectWifi() succeeded. Fall back to the
-    // primary URL as a safety net (should never be needed in normal flow).
-    const char* url = activeIngestUrl_ ? activeIngestUrl_ : secrets::INGEST_URL;
-
-    Serial.printf("[UPLOAD] %s (file=%s): file_bytes=%u heap_free=%u net=%s url=%s\n",
-                  sessionId.c_str(), filename.c_str(), (unsigned)expectedBytes,
-                  (unsigned)ESP.getFreeHeap(),
-                  activeNet_ == (uint8_t)ActiveNet::Remote ? "remote" : "home",
-                  url);
-
-    // --- Stream directly from the file into HTTPClient ---------------------
-    // Avoids loading the whole CSV into a heap String. On a 320 KB DRAM
-    // device a file with >~1500 rows (~225 KB) would exhaust the heap
-    // mid-String, silently truncate the upload, and the partial 2xx response
-    // would cause the file to be deleted with data permanently lost.
-    // Using HTTPClient::sendRequest(type, Stream*, size) bypasses the heap
-    // entirely: the HTTP stack reads the file in small chunks as it sends.
-    size_t fileSize = 0;
-    Stream* fileStream = store_->openPendingUploadStream(filename, fileSize);
-
-    String body;  // only used as fallback for SdFat backend
-    if (!fileStream) {
-        // SdFat backend (V1.2): fall back to buffered read.
-        // 1 MB cap keeps us within available heap on smaller files.
-        constexpr size_t MAX_FALLBACK_BYTES = 1 * 1024 * 1024;
-        Serial.printf("[UPLOAD] %s: stream unavailable (SdFat?), falling back to String read\n",
-                      sessionId.c_str());
-        if (!store_->readPendingUploadToString(filename, MAX_FALLBACK_BYTES, body) || body.length() == 0) {
-            Serial.printf("[UPLOAD] %s: read failed (bytes=%u maxFallback=%u)\n",
-                          sessionId.c_str(), (unsigned)expectedBytes, (unsigned)MAX_FALLBACK_BYTES);
-            return false;
-        }
-        fileSize = body.length();
-        Serial.printf("[UPLOAD] %s: fallback string_bytes=%u heap_after=%u\n",
-                      sessionId.c_str(), (unsigned)fileSize, (unsigned)ESP.getFreeHeap());
-    } else {
-        Serial.printf("[UPLOAD] %s: streaming file_bytes=%u heap=%u\n",
-                      sessionId.c_str(), (unsigned)fileSize, (unsigned)ESP.getFreeHeap());
-    }
-
-    if (fileSize == 0) {
-        Serial.printf("[UPLOAD] %s: zero bytes, skipping\n", sessionId.c_str());
-        store_->closeSessionStream();
-        return false;
-    }
-
-    HTTPClient http;
-    // v0.9.0: HTTPS support for the remote (internet-facing) endpoint.
-    // WiFiClientSecure is heap-allocated so it doesn't blow the task stack.
-    // setInsecure() skips certificate chain verification -- acceptable for
-    // GPS/radiation telemetry over a residential hotspot; avoids needing to
-    // embed a CA bundle in flash.
-    WiFiClientSecure* secureClient = nullptr;
-    bool beginOk;
-    if (isHttpsUrl(url)) {
-        secureClient = new WiFiClientSecure();
-        secureClient->setInsecure();
-        beginOk = http.begin(*secureClient, url);
-    } else {
-        beginOk = http.begin(url);
-    }
-    if (!beginOk) {
-        Serial.printf("[UPLOAD] %s: http.begin('%s') failed\n",
-                      sessionId.c_str(), url);
-        store_->closeSessionStream();
-        delete secureClient;
-        return false;
-    }
-    http.setTimeout(30000);   // larger sessions need more time to stream
-    http.addHeader("Content-Type", "text/csv");
-    http.addHeader("X-Session-Id", sessionId);
-    http.addHeader("X-Tracker-Id", chipIdString());
-    http.addHeader("X-Firmware",   cfg::FW_VERSION);
-    // v0.9.0: HTTP Basic Auth for the internet-facing endpoint (nginx proxy).
-    // Applied only when creds are configured and we're on the remote network.
-    if (activeIngestUser_ && activeIngestUser_[0] != '\0') {
-        http.setAuthorization(activeIngestUser_, activeIngestPass_ ? activeIngestPass_ : "");
-    }
-
-    const uint32_t t0 = millis();
-    int code = 0;
-    String resp;
-    // v0.7.1: pet the WDT immediately before AND after every HTTP request.
-    // v2.2: the body is sent in whole-CSV-line chunks of
-    // cfg::UPLOAD_CHUNK_BYTES over one keep-alive connection, so no single
-    // un-petted window can exceed TASK_WDT_TIMEOUT_S even at ~300 B/s.
-    // One sendRequest blocks for (chunkBytes/linkRate) + 30 s response
-    // timeout ~= 57 s worst case; 8192/400 + 30 = 50.5 s at the field-
-    // measured LTE pace. The API parses each chunk independently (header
-    // rows skipped value-based, upserts idempotent), so chunked == single.
-    esp_task_wdt_reset();
-    constexpr size_t CH = cfg::UPLOAD_CHUNK_BYTES;
-    if (fileStream) {
-        // Stream path: no heap allocation for the whole body; one chunk
-        // buffer is reused for every POST.
-        uint8_t* cbuf = (uint8_t*)malloc(CH);
-        if (!cbuf) {
-            Serial.printf("[UPLOAD] %s: chunk buffer alloc failed (%u)\n",
-                          sessionId.c_str(), (unsigned)CH);
-            store_->closeSessionStream();
-            delete secureClient;
-            secureClient = nullptr;
-            return false;
-        }
-        size_t sent = 0;   // body bytes POSTed so far
-        size_t carry = 0;  // partial-line bytes held over to the next chunk
-        uint32_t chunks = 0;
-        bool eof = false;
-        bool okAll = true;
-        while (okAll && (!eof || carry > 0)) {
-            size_t n = carry;
-            if (!eof) {
-                size_t want = CH - carry;
-                int got = fileStream->readBytes((char*)cbuf + carry, (unsigned)want);
-                if (got < 0) got = 0;
-                n += (size_t)got;
-                if ((size_t)got < want) eof = true;  // short read == EOF
-                if (n == 0) { okAll = false; break; }
-            }
-            // Send only whole lines: a row split across two POSTs would be
-            // rejected by the API's per-request CSV parse. On EOF the tail
-            // IS the final row, so send everything held.
-            size_t last = n;
-            if (!eof) {
-                while (last > 0 && cbuf[last - 1] != '\n') --last;
-                if (last == 0) last = n;  // single row longer than CH
-            }
-            carry = n - last;
-            if (carry) memmove(cbuf, cbuf + last, carry);
-            if (last) {
-                code = http.POST(cbuf, last);
-                if (code > 0) resp = http.getString();  // drain body for reuse
-                if (code < 200 || code >= 300) { okAll = false; break; }
-                sent += last;
-                ++chunks;
-            }
-            esp_task_wdt_reset();
-        }
-        free(cbuf);
-        lastChunks_ = chunks;
-        if (okAll && sent != fileSize) okAll = false;
-        if (!okAll && code == 0) code = HTTPC_ERROR_SEND_PAYLOAD_FAILED;
-        if (!okAll) {
-            // v2.3: report how far the drain got. `sent` vs the ceil division
-            // tells a stalled write apart from a rejected chunk immediately:
-            // sent == 0 -> nothing left the radio; sent < expected -> mid-body
-            // stop; chunks == expected with a bad code -> server-side refusal.
-            Serial.printf("[UPLOAD] %s: chunk %u/%u failed at %u/%u bytes http=%d\n",
-                          sessionId.c_str(), (unsigned)chunks,
-                          (unsigned)wgate::chunkCount(fileSize, CH),
-                          (unsigned)sent, (unsigned)fileSize, code);
-            store_->closeSessionStream(); delete secureClient; secureClient = nullptr; return false;
-        }
-    } else {
-        // String fallback (SdFat backend): same line-aligned chunking.
-        size_t off = 0;
-        uint32_t chunks = 0;
-        bool okAll = true;
-        while (off < fileSize && okAll) {
-            size_t want = CH;
-            if (fileSize - off < want) want = fileSize - off;
-            size_t endAt = off + want;
-            int nl = (int)endAt - 1;
-            if (endAt < fileSize) {
-                int found = body.lastIndexOf('\n', (unsigned)(endAt - 1));
-                if (found >= (int)off) nl = found;
-            }
-            size_t len = (size_t)nl - off + 1;
-            code = http.POST((uint8_t*)body.c_str() + off, len);
-            if (code > 0) resp = http.getString();
-            if (code < 200 || code >= 300) { okAll = false; break; }
-            off += len;
-            ++chunks;
-            esp_task_wdt_reset();
-        }
-        lastChunks_ = chunks;
-    }
-    esp_task_wdt_reset();
-    http.end();
-    store_->closeSessionStream();
-    // Clean up the heap-allocated TLS client (if any) after http.end().
-    delete secureClient;
-    secureClient = nullptr;
-    lastHttpStatus_ = code;
-
-    if (code >= 200 && code < 300) {
-        const uint32_t took = (uint32_t)(millis() - t0);
-        lastCycleMs_    = took;
-        lastCycleBytes_ = fileSize;
-        // v2.3: add chunks + effective rate so a slow-link diagnosis no longer
-        // needs a server-side stopwatch. rate is in bytes/s (integer).
-        const uint32_t rate = took ? (uint32_t)((uint64_t)fileSize * 1000u / took) : 0u;
-        Serial.printf("[UPLOAD] %s OK http=%d %ums file_bytes=%u chunks=%u rate=%uB/s resp=%s\n",
-                      sessionId.c_str(), code, (unsigned)took,
-                      (unsigned)fileSize, (unsigned)lastChunks_, (unsigned)rate,
-                      resp.length() > 200 ? "<truncated>" : resp.c_str());
-        return true;
-    }
-    lastCycleBytes_ = fileSize;
-    Serial.printf("[UPLOAD] %s FAIL http=%d %ums resp=%s\n",
-                  sessionId.c_str(), code, (unsigned)(millis() - t0),
-                  resp.length() > 200 ? "<truncated>" : resp.c_str());
+bool WifiUploader::reportFailure(const char* reason) {
+    result_ = reason;
+    char msg[120];
+    snprintf(msg, sizeof(msg), "fail=%s net=%s ack=%u/%u chunks=%u http=%d link=%d reason=%u heap=%u",
+             reason, activeNet() == ActiveNet::Remote ? "remote" : "home",
+             (unsigned)ackBytes_, (unsigned)fileBytes_, (unsigned)lastChunks_,
+             lastHttpStatus_, (int)WiFi.status(), (unsigned)disconnectReason(), (unsigned)ESP.getFreeHeap());
+    Serial.printf("[UPLOAD] %s\n", msg);
+    event_log::appendEvent("UPLOAD", msg);
     return false;
 }
 
+bool WifiUploader::uploadOne(const String& filename, const String& sessionId, size_t expectedBytes) {
+    lastHttpStatus_ = 0;
+    lastChunks_ = 0;
+    fileBytes_ = expectedBytes;
+    ackBytes_ = 0;
+    result_ = "opening";
+    if (!expectedBytes || !sessionId.length()) return reportFailure("empty");
+    const bool resume = resumeFile_ == filename && resumeOffset_ < expectedBytes;
+    size_t ack = resume ? resumeOffset_ : 0;
+    ackBytes_ = ack;
+    size_t fileSize = 0;
+    Stream* stream = store_->openPendingUploadStream(filename, fileSize, ack);
+    struct Close {
+        SessionStore* store;
+        ~Close() { store->closeSessionStream(); }
+    } close{store_};
+    String fallback;
+    if (!stream) {
+        if (store_->backend() != SessionStore::Backend::SdFat ||
+            !store_->readPendingUploadToString(filename, 1024 * 1024, fallback))
+            return reportFailure("open");
+        fileSize = fallback.length();
+    }
+    if (fileSize != expectedBytes) return reportFailure("length");
+    std::unique_ptr<uint8_t[]> buf(new(std::nothrow) uint8_t[cfg::UPLOAD_CHUNK_BYTES]);
+    if (!buf) return reportFailure("memory");
 
-// Evaluates the VBAT hysteresis latch for this cycle and refreshes the charge
-// trend from the same sample pair. Pure decisions live in wgate:: so the host
-// suite can exercise them without hardware (see test/test_wifi_gate_native).
+    // Transports outlive HTTPClient even on early exits and keep-alive.
+    WiFiClient plain;
+    WiFiClientSecure secure;
+    HTTPClient http;
+    const bool tls = isHttpsUrl(activeIngestUrl_);
+    event_log::markUpload(ack, expectedBytes);
+    if (tls) {
+        if (time(nullptr) < 1700000000) {
+            configTzTime(cfg::LOCAL_TZ, "pool.ntp.org", "time.cloudflare.com");
+            for (int i = 0; i < 80 && time(nullptr) < 1700000000; ++i)
+                vTaskDelay(pdMS_TO_TICKS(100));
+            if (time(nullptr) < 1700000000) return reportFailure("clock");
+        }
+        secure.setCACert(TRACKER_TRUST_ROOTS);
+        secure.setHandshakeTimeout(12);
+    } else if (activeNet() == ActiveNet::Remote || activeIngestUser_) {
+        return reportFailure("https_required");
+    }
+    WiFiClient& client = tls ? static_cast<WiFiClient&>(secure) : plain;
+    if (!http.begin(client, activeIngestUrl_)) return reportFailure("url");
+    http.setConnectTimeout(10000);
+    http.setTimeout(15000);
+    if (activeIngestUser_) http.setAuthorization(activeIngestUser_, activeIngestPass_);
+    const char* keys[] = {"X-Tracker-Receipt"};
+    http.collectHeaders(keys, 1);
+    size_t offset = ack;
+    const char* failure = "transport";
+    auto read = [&](uint8_t* dst, size_t size) -> size_t {
+        if (stream) return stream->readBytes((char*)dst, size);
+        memcpy(dst, fallback.c_str() + offset, size);
+        offset += size;
+        return size;
+    };
+    auto post = [&](uint8_t* data, size_t n, size_t start) -> bool {
+        esp_task_wdt_reset();
+        uint8_t hash[32];
+        char digest[65];
+        if (mbedtls_sha256_ret(data, n, hash, 0) != 0) {
+            failure = "hash";
+            return false;
+        }
+        for (size_t i = 0; i < sizeof(hash); ++i)
+            snprintf(digest + 2*i, 3, "%02x", hash[i]);
+        http.addHeader("Content-Type", "text/csv");
+        http.addHeader("X-Session-Id", sessionId);
+        http.addHeader("X-Tracker-Id", chipIdString());
+        http.addHeader("X-Firmware", cfg::FW_VERSION);
+        http.addHeader("X-Tracker-SHA256", digest);
+        result_ = "posting";
+        const uint32_t t0 = millis();
+        const int code = http.POST(data, n);
+        lastHttpStatus_ = code;
+        const String receipt = http.header("X-Tracker-Receipt");
+        if (code > 0 && http.getSize() >= 0 && http.getSize() <= 2048)
+            http.getString(); // drain the small JSON response before reuse
+        else if (code > 0) {
+            // Proxies may use chunked encoding. Never buffer an unbounded
+            // response or reuse a socket with outstanding body bytes.
+            client.stop();
+        }
+        esp_task_wdt_reset();
+        const bool ok = delivery::verified(code, digest, receipt.c_str());
+        Serial.printf("[UPLOAD] net=%s offset=%u size=%u http=%d verified=%d ms=%u rssi=%d\n",
+                      tls ? "tls" : "lan", (unsigned)start, (unsigned)n, code,
+                      (int)ok, (unsigned)(millis() - t0), WiFi.RSSI());
+        if (!ok) {
+            failure = code <= 0 ? "transport" : code == 200 ? "receipt" : "http";
+            return false;
+        }
+        ackBytes_ = start + n;
+        event_log::markUpload(ackBytes_, fileSize);
+        ++lastChunks_;
+        return true;
+    };
+    const auto result = delivery::transfer(buf.get(), cfg::UPLOAD_CHUNK_BYTES,
+                                           fileSize, ack, read, post);
+    http.end();
+    if (result != delivery::Result::Complete) {
+        if (ack && ack < fileSize) {
+            resumeFile_ = filename;
+            resumeOffset_ = ack;
+        }
+        if (result == delivery::Result::ReadError) return reportFailure("read");
+        if (result == delivery::Result::InvalidRow) return reportFailure("framing");
+        return reportFailure(failure);
+    }
+    if (resumeFile_ == filename) { resumeFile_ = ""; resumeOffset_ = 0; }
+    Serial.printf("[UPLOAD] %s OK http=200 file_bytes=%u chunks=%u verified=1\n",
+                  sessionId.c_str(), (unsigned)fileSize, (unsigned)lastChunks_);
+    result_ = "verified";
+    return true;
+}
+
 bool WifiUploader::vbatGateAllows() {
     const float vbat = trackerLastVbat();
-    const bool  ok   = wgate::vbatGateOk(vbat, vbatGateOpen_,
+    const bool  ok   = vbat > 0.f && wgate::vbatGateOk(vbat, vbatGateOpen_,
                                           cfg::VBAT_MIN_FOR_WIFI,
                                           cfg::VBAT_GATE_FLOOR);
     // 60 s between cycles; the charger's CC phase moves a 1S cell ~20 mV/min,
@@ -606,6 +494,7 @@ uint32_t WifiUploader::runOnce() {
     // below needs only one listing. Read-only, so the "no pending -> never
     // open the radio" optimization is unchanged.
     auto pending = store_->listPendingUploads();
+    queued_ = pending.size();
     size_t pendingBytes = 0;
     for (const auto& p : pending) pendingBytes += p.sizeBytes;
 
@@ -615,6 +504,7 @@ uint32_t WifiUploader::runOnce() {
     // (BLE + GPS, ~80 mA steady) is fine; only the radio is risky. Skip the
     // cycle and try again next interval -- pending files stay queued.
     if (!vbatGateAllows()) {
+        result_ = "battery";
         ++skippedCount_;
         lastSkipReason_ = wgate::SkipBattery;
         lastSkipMv_     = (int)(trackerLastVbat() * 1000.0f + 0.5f);
@@ -629,21 +519,19 @@ uint32_t WifiUploader::runOnce() {
         return 0;
     }
 
-    // v0.4.0: only rotate the active day file to pending-upload state when
-    // there are zero pending files already. This prevents fragmenting the
-    // active file into dozens of tiny .up.csv slices when we are out of
-    // Wi-Fi range for a long time -- recording keeps appending to the
-    // existing day file and we make a single, larger pending file once we
-    // succeed in uploading whatever was already queued.
+    // Let a small active file grow during an outage. Rotate after a
+    // successful association below so an old rejection cannot starve it.
     if (pending.empty()) {
         store_->rotateForUpload();
         pending = store_->listPendingUploads();
+        queued_ = pending.size();
         pendingBytes = 0;
         for (const auto& p : pending) pendingBytes += p.sizeBytes;
     }
 
     if (pending.empty()) {
         // Nothing queued; don't bring up the radio at all.
+        result_ = "empty_queue";
         lastSkipReason_ = wgate::SkipNoPending;
         lastSkipMv_     = -1;
         // v2.3: print it. Before this, an idle device emitted nothing at all
@@ -682,7 +570,11 @@ uint32_t WifiUploader::runOnce() {
         event_log::appendEvent("WIFI", startMsg);
     }
 
+    lastHttpStatus_ = 0;
+    result_ = "associating";
+    const uint32_t before = connectAttempts_;
     if (!connectWifi()) {
+        result_ = "association";
         ++failedCount_;
         busy_ = false;
         phase_ = (uint8_t)Phase::Idle;
@@ -691,40 +583,31 @@ uint32_t WifiUploader::runOnce() {
         // (DISCONNECTED) means no association happened at all; 4 is a refused
         // association. Distinguishing "AP absent" from "wrong password" from
         // the persistent log saves a whole debug cycle next time.
-        char failMsg[48];
-        snprintf(failMsg, sizeof(failMsg), "connect_fail attempts=%u last_status=%d(%s)",
-                 (unsigned)connectAttempts_, lastConnectStatus_,
-                 wgate::statusName(lastConnectStatus_));
+        char failMsg[100];
+        snprintf(failMsg, sizeof(failMsg), "connect_fail attempts=%u last_status=%d(%s) reason=%u",
+                 (unsigned)(connectAttempts_ - before), lastConnectStatus_,
+                 wgate::statusName(lastConnectStatus_), (unsigned)disconnectReason());
         event_log::appendEvent("WIFI", failMsg);
         Serial.printf("[WIFI] no network; %u attempt(s) this cycle last_status=%d(%s)\n",
-                      (unsigned)connectAttempts_, lastConnectStatus_,
+                      (unsigned)(connectAttempts_ - before), lastConnectStatus_,
                       wgate::statusName(lastConnectStatus_));
         return 0;
     }
 
+    if (store_->sampleCount() > 0 && store_->rotateForUpload()) {
+        auto sealed = store_->listPendingUploads();
+        if (!sealed.empty()) pending.swap(sealed);
+        queued_ = pending.size();
+    }
     uint32_t ok = 0;
     size_t   bytesSent  = 0;
     uint32_t totalChunks = 0;
     const uint32_t cycleT0 = millis();
     for (const auto& p : pending) {
-        // v0.4.5: stale zero-byte .up.csv files (left over from earlier
-        // panic-crashes that rotated but died before writing) would pile
-        // up forever and trip the exponential backoff. Treat them as a
-        // successful upload so they get deleted from disk.
-        if (p.sizeBytes == 0) {
-            Serial.printf("[UPLOAD] %s: stale zero-byte file, removing (%s)\n",
-                          p.sessionId.c_str(), p.filename.c_str());
-            if (store_->removePendingUpload(p.filename)) {
-                ++ok;
-                ++uploadedCount_;
-            }
-            continue;
-        }
         event_log::markPhase("WIFI_POST");
         phase_ = (uint8_t)Phase::Posting;
         if (uploadOne(p.filename, p.sessionId, p.sizeBytes)) {
-            ++ok;
-            ++uploadedCount_;
+
             bytesSent   += p.sizeBytes;
             totalChunks += lastChunks_;
             lastSuccess_ = millis();
@@ -732,6 +615,9 @@ uint32_t WifiUploader::runOnce() {
             // The "never duplicate data on device" contract is the whole
             // point of the rotate-then-delete model.
             if (store_->removePendingUpload(p.filename)) {
+                ++ok;
+                ++uploadedCount_;
+                if (queued_) --queued_;
                 Serial.printf("[UPLOAD] %s: removed from device (%s)\n",
                               p.sessionId.c_str(), p.filename.c_str());
             } else {
@@ -741,8 +627,16 @@ uint32_t WifiUploader::runOnce() {
             }
         } else {
             ++failedCount_;
+            // Isolate bad files. Stop on link, authentication and service failures.
+            if ((lastHttpStatus_ <= 0 && (!strcmp(result_, "transport") ||
+                !strcmp(result_, "clock") || !strcmp(result_, "memory"))) ||
+                lastHttpStatus_ == 401 || lastHttpStatus_ == 403 ||
+                lastHttpStatus_ == 429 || lastHttpStatus_ >= 500 ||
+                !strcmp(result_, "receipt")) {
+                preferRemote_ = activeNet() != ActiveNet::Remote;
+                break;
+            }
         }
-        // Brief yield between files so BLE/UI tasks keep running.
         vTaskDelay(pdMS_TO_TICKS(50));
         // v0.7.1: pet the WDT between files. A backlog of N files each
         // taking up to 30 s would otherwise WDT-panic on the 2nd file.

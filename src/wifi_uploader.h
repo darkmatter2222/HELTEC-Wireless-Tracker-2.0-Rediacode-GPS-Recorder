@@ -1,21 +1,9 @@
 // =============================================================================
 // HTIT-Tracker Wi-Fi uploader.
 //
-// On a fixed cadence (secrets::UPLOAD_INTERVAL_MS) this module:
-//   1. If no Wi-Fi profile (home or hotspot) is configured, does nothing.
-//   2. If there are no completed sessions to upload, does nothing.
-//   3. Otherwise tries the HOME network first, then REMOTE (hotspot) as a
-//      fallback. POSTs each pending session CSV to the endpoint associated
-//      with whichever network connected. On HTTP 2xx removes the session
-//      file from LittleFS.
-//   4. Disconnects Wi-Fi when finished to save power and reduce BLE
-//      coexistence noise.
-//
-// Dual-network flow (v0.9.0):
-//   Home profile:   secrets::WIFI_SSID  + WIFI_PASSWORD  -> INGEST_URL
-//   Remote profile: secrets::WIFI_SSID2 + WIFI_PASSWORD2 -> INGEST_URL2
-//                   + optional HTTP Basic Auth (INGEST_USER / INGEST_PASS)
-//                   + HTTPS supported (TLS cert verification skipped)
+// A successful network gets first preference next cycle. Remote requires
+// verified HTTPS. Retire immutable pending files only after a server digest
+// receipt for every chunk. A reboot replays from zero with duplicate checks.
 //
 // Public surface is intentionally tiny: begin() once in setup(), tick()
 // every loop iteration. Work runs on a dedicated FreeRTOS task (core 0).
@@ -112,6 +100,20 @@ private:
     void taskLoop();
 
     bool connectWifi();
+    bool preferRemote_ = false;
+    String resumeFile_;
+    size_t resumeOffset_ = 0;
+    volatile size_t queued_ = 0;
+    volatile size_t ackBytes_ = 0, fileBytes_ = 0;
+    const char* volatile result_ = "idle";
+    bool reportFailure(const char* reason);
+public:
+    uint8_t disconnectReason() const;
+    size_t queued() const { return queued_; }
+    size_t ackBytes() const { return ackBytes_; }
+    size_t fileBytes() const { return fileBytes_; }
+    const char* result() const { return result_; }
+private:
     void disconnectWifi();
     bool uploadOne(const String& filename, const String& sessionId, size_t expectedBytes);
     // One association attempt against a single SSID. Fills *elapsedMs with the
