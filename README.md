@@ -278,15 +278,16 @@ heltec-tracker/
 │   ├── render_screens.py         generate TFT screen PNG mockups (Pillow)
 │   ├── capture_boot.py           reset device + capture boot log
 │   ├── overnight_watch.py        log-tailing watchdog with reconnect
-│   ├── test_device.py            on-device integration suite (50 records)
+│   ├── test_device.py            on-device integration suite (51 records)
 │   ├── elf_decode.py             firmware ELF inspector: header/sections/sym/addr2line
 │   ├── sink_server.py            fixed-rate TCP sink for WDT/chunk repros
 │   ├── test_api_ingest.py        API smoke test: POST /ingest/csv round trip
 │   └── test_api_recompute.py     API smoke test: /admin/recompute-sessions
-├── test/                         Native (host-PC) Unity suites — 214 cases / 15 suites
+├── test/                         Native (host-PC) Unity suites — 231 cases / 16 suites
 │   ├── test_button_native/       blogic:: press + screen/dose logic (11)
 │   ├── test_battery_native/      LiPo voltage-to-percent interpolation (11)
 │   ├── test_csv_schema_native/   12-column schema + MIN_VALID_TS_MS gate (23)
+│   ├── test_delivery_native/     chunk boundaries, resume, receipts, retries (11)
 │   ├── test_disk_gate_native/    dgate:: disk-reserve gate + self-heal (11)
 │   ├── test_dose_persistence_native/  NVS write-gate decision logic (9)
 │   ├── test_gps_epoch_native/    gepoch:: anchor + projection (16)
@@ -295,6 +296,7 @@ heltec-tracker/
 │   ├── test_line_count_native/   O(1) buffered newline counter (10)
 │   ├── test_link_health_native/  BLE link-stall watchdog + millis wraparound (7)
 │   ├── test_session_paths_native/ spath:: filename grammar + rotation (13)
+│   ├── test_store_gate_native/   sgate:: lock-retry ladder + relist trust (17)
 │   ├── test_wifi_gate_native/    wgate:: uploader decisions (40)
 │   ├── test_wifi_cycle_sim_native/ full-cycle simulator, injected scenarios (23)
 │   └── test_wifi_network_select_native/ dual-profile + Basic Auth logic (14)
@@ -312,7 +314,7 @@ heltec-tracker/
 ```
 
 > The header-only decision headers (`button_logic.h`, `gps_epoch.h`,
-> `session_paths.h`, `wifi_gate.h`, `disk_gate.h`) are **compiled twice**: by the
+> `session_paths.h`, `wifi_gate.h`, `disk_gate.h`, `store_gate.h`) are **compiled twice**: by the
 > firmware *and* by the host-side Unity suites. A test can therefore never drift
 > from the code that runs on the device — see [Testing](#testing).
 
@@ -633,10 +635,10 @@ change** — never deferred to a later session. A turn is only finished when ste
 
 | # | Command | Expected |
 |---|---------|----------|
-| 1 | `pio test -e native` | `214 test cases: 214 succeeded` across 15 suites |
-| 2 | `pio run -e heltec_tracker_v2` *(only if any `src/` file changed)* | `SUCCESS` — RAM ≈ 16.8 %, Flash ≈ 59.9 % |
+| 1 | `pio test -e native` | `231 test cases: 231 succeeded` across 16 suites |
+| 2 | `pio run -e heltec_tracker_v2` *(only if any `src/` file changed)* | `SUCCESS` — RAM ≈ 16.8 %, Flash ≈ 60.4 % |
 | 3 | `pio run -e heltec_tracker_v2 -t upload --upload-port COM3` | `Hard resetting via RTS pin...` |
-| 4 | `python scripts\test_device.py --port COM3` | **0 failed** out of 50 records |
+| 4 | `python scripts\test_device.py --port COM3` | **0 failed** out of 51 records |
 | 5 | `python scripts\test_api_ingest.py` + `python scripts\test_api_recompute.py` *(if `api/` changed)* | both exit 0 |
 | 6 | `python scripts\render_screens.py` *(if a screen layout changed)* | `Done — 6 PNG files in docs/screens/` |
 
@@ -682,10 +684,11 @@ same commit.
 | `test_gps_epoch_native` | 16 | `gepoch::` anchor → project → re-anchor chain, drift sign, wraparound |
 | `test_session_paths_native` | 13 | `spath::` filename grammar, day/pending disjointness, rotation truth table |
 | `test_delivery_native` | 11 | Chunk boundaries, resume, receipts, retries, input timing, dose checkpoints and API fixture |
-| **Total** | **214** | |
+| `test_store_gate_native` | 17 | `sgate::` lock-retry ladder + WDT budget, relist loop, listing-authoritative trust table, terminal `lock_busy` chain |
+| **Total** | **231** | |
 
 The shared logic headers (`src/delivery.h`, `src/dose_gate.h`, `src/wifi_gate.h`, `src/button_logic.h`,
-`src/gps_epoch.h`, `src/session_paths.h`, `src/disk_gate.h`) are `#include`d **directly** by their
+`src/gps_epoch.h`, `src/session_paths.h`, `src/disk_gate.h`, `src/store_gate.h`) are `#include`d **directly** by their
 suites and compiled by the firmware too — so a test can never drift from the code
 that runs on the device. New decision logic follows the same pattern: pure
 functions in a short namespace, firmware calls them, the suite asserts every
@@ -694,16 +697,16 @@ chained multi-cycle scenario, with hand-computed expected values.
 
 ### Device suite (hardware on COM3)
 
-`scripts/test_device.py` is an on-device integration suite of **50 records**: heartbeat
+`scripts/test_device.py` is an on-device integration suite of **51 records**: heartbeat
 field set + cadence, every REPL command's timing, sample-count consistency, Wi-Fi
 gate/`WIFISTAT` diagnostics, chunked-drain byte reconciliation, BLE reconnect chain,
 WIPE guards, event-log writes, and a 30-second serial loop-latency probe.
 
 | Device state | Result |
 |--------------|--------|
-| Loaded (files queued, GPS fixing) | 49 passed, 1 skipped |
-| Idle, peer advertising | 44 passed, **0 failed**, 6 skipped |
-| Idle, peer asleep (not advertising) | 43 passed, **0 failed**, 7 skipped |
+| Loaded (files queued, GPS fixing) | 50 passed, 1 skipped |
+| Idle, peer advertising | 45 passed, **0 failed**, 6 skipped |
+| Idle, peer asleep (not advertising) | 44 passed, **0 failed**, 7 skipped |
 
 The six that skip on an idle device (`sample_count_consistency`, `sync_forces_cycle`,
 `chunked_drain_integrity`, `event_log_new_fields`, `log_writes_after_clear`,

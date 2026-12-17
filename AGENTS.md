@@ -48,10 +48,10 @@ Commit types: `feat`, `fix`, `refactor`, `docs`, `chore`.
 
 **Never commit with a failing or ERRORED suite.** The gate is:
 
-1. `pio test -e native` → `214 test cases: 214 succeeded`
+1. `pio test -e native` → `231 test cases: 231 succeeded`
 2. `pio run -e heltec_tracker_v2` → SUCCESS (if any `src/` file changed)
 3. `pio run -e heltec_tracker_v2 -t upload --upload-port COM3`
-4. `python scripts\test_device.py --port COM3` → 0 failed (50 records)
+4. `python scripts\test_device.py --port COM3` → 0 failed (51 records)
 5. `python scripts\test_api_ingest.py` + `python scripts\test_api_recompute.py`
    → exit 0 (if any `api/` file changed)
 6. `python scripts\render_screens.py` → 6 PNGs (if a `Ui::render*()` layout changed)
@@ -112,7 +112,7 @@ heltec-tracker/                   <- repo root (was heltec_tracker/ in monorepo)
 │   ├── capture_boot.py           # trigger ESP32 reset via DTR/RTS, capture boot log
 │   ├── render_screens.py         # regenerate TFT screen PNG mockups (Pillow)
 │   ├── import_tracks.py          # bulk-import RadiaCode app track exports (--merge)
-│   ├── test_device.py            # on-device integration suite (50 records, COM3)
+│   ├── test_device.py            # on-device integration suite (51 records, COM3)
 │   ├── elf_decode.py             # firmware ELF: header/sections/sym/addr2line (v2.3)
 │   ├── lfs_rescue_read.py        # chunked raw flash reader (full-volume LFS rescue, v2.4)
 │   ├── sink_server.py            # fixed-rate TCP sink for WDT/chunk repros
@@ -528,7 +528,7 @@ monotonic per-boot counter.
 | `consec=` | consecutive link failures driving the backoff multiplier (battery skips excluded) |
 | `gate=` | `open` = PA allowed, `close` = latched below the floor |
 | `chg=` | 1 = pack measurably charging (>= `cfg::VBAT_CHARGE_RUN` rising samples) |
-| `skip=` | last no-HTTP reason: `none` / `battery` / `no_pending` / `disabled` |
+| `skip=` | last no-HTTP reason: `none` / `battery` / `no_pending` / `disabled` / `lock_busy` (store mutex stayed contended past the bounded retry; not a link failure, so it never ramps the backoff) |
 | `skipMv=` | mV of the VBAT sample that produced that decision (-1 = not a battery skip) |
 | `batterySkips=` | total cycles ended early on the gate since boot |
 | `status=` | `WL_*` driver code of the last association, decoded (6 = `DISCONNECTED` = AP absent, 4 = `CONNECT_FAILED` = refused/wrong password) |
@@ -973,10 +973,10 @@ green and the docs carry the current totals.
 
 | # | Command | Expected |
 |---|---------|----------|
-| 1 | `pio test -e native` (with the `gcc`/`g++`/`ar` wrapper dir on `PATH`) | `214 test cases: 214 succeeded` across 15 suites |
-| 2 | `pio run -e heltec_tracker_v2` (only if any `src/` file changed) | `SUCCESS`, RAM ≈ 16.8 %, Flash ≈ 59.9 % |
+| 1 | `pio test -e native` (with the `gcc`/`g++`/`ar` wrapper dir on `PATH`) | `231 test cases: 231 succeeded` across 16 suites |
+| 2 | `pio run -e heltec_tracker_v2` (only if any `src/` file changed) | `SUCCESS`, RAM ≈ 16.8 %, Flash ≈ 60.4 % |
 | 3 | `pio run -e heltec_tracker_v2 -t upload --upload-port COM3` | `Hard resetting via RTS pin...` |
-| 4 | `python scripts\test_device.py --port COM3` | **0 failed** out of 50 records (skips are legitimate idle states, failures are not) |
+| 4 | `python scripts\test_device.py --port COM3` | **0 failed** out of 51 records (skips are legitimate idle states, failures are not) |
 | 5 | `python scripts\test_api_ingest.py` then `python scripts\test_api_recompute.py` (only if `api/` changed) | both exit 0 — "All assertions PASSED" |
 | 6 | `python scripts\render_screens.py` (only if a `Ui::render*()` layout changed) | "Done — 6 PNG files in docs/screens/" |
 
@@ -1031,7 +1031,7 @@ Every new record name belongs in the device-suite table below.
 
 ### Native unit tests (runs on host PC — no hardware required)
 
-Fifteen test suites live under `test/`:
+Sixteen test suites live under `test/`:
 
 | Suite                    | Tests | What it validates |
 |--------------------------|-------|-------------------|
@@ -1050,14 +1050,16 @@ Fifteen test suites live under `test/`:
 | `test_button_native`             | 11    | `blogic::` helpers: debounce + press-length engine (short/long, bounce, `millis()` wraparound, chained holds), screen/picker cursor modulus, dose value/unit scaling ladder (v2.3) |
 | `test_gps_epoch_native`          | 16    | `gepoch::` helpers: `composeUtcMs` against hand-computed epoch values, re-anchor gate + 30 s pacing chain, `millisAnchorFor` age correction, `project` monotonicity through an outage + wraparound, `driftMs` sign, the 2020 gate, and the full anchor → project → re-anchor chain (v2.3) |
 | `test_session_paths_native`      | 13    | `spath::` helpers: `pendingName` format/guards/truncation, `isPendingName` vs `isDayName` disjointness, day-id recovery from both filename forms, `pendingCandidate` with/without UTC, the `shouldOpenDay`/`shouldRotateDay` truth table + invariant, and a rotation chain over a fake directory (v2.3) |
+| `test_store_gate_native`         | 17    | `sgate::` helpers: bounded lock-retry ladder + WDT budget, `EMPTY_RELIST_MAX` relist loop, `listingAuthoritative` empty-vs-non-empty trust table with busy-counter wraparound, and the terminal `lock_busy` skip chain (v3.0-rc2) |
 
 Every one of those suites that covers a decision includes the firmware header
 directly instead of re-declaring the logic, so it cannot drift from the device
 code: `src/wifi_gate.h` (`wgate`), `src/button_logic.h` (`blogic`),
-`src/gps_epoch.h` (`gepoch`), `src/session_paths.h` (`spath`) and
-`src/disk_gate.h` (`dgate`). The firmware compiles the same headers —
-`button.cpp`/`ui.cpp`, `gps_module.cpp`, `session_store.cpp`/`main.cpp`
-delegate to them instead of carrying inline arithmetic.
+`src/gps_epoch.h` (`gepoch`), `src/session_paths.h` (`spath`),
+`src/disk_gate.h` (`dgate`) and `src/store_gate.h` (`sgate`). The firmware
+compiles the same headers — `button.cpp`/`ui.cpp`, `gps_module.cpp`,
+`session_store.cpp`/`main.cpp` delegate to them instead of carrying inline
+arithmetic.
 
 **Prerequisites on Windows**: PlatformIO's native env calls `gcc`/`g++`/`ar` which
 are not in PATH by default. If VS Build Tools 2022 is installed, create one-time
@@ -1074,11 +1076,11 @@ Set-Content "$wrapDir\ar.bat"   "@echo off`r`n`"$llvm\llvm-ar.exe`" %*" -Encodin
 $env:PATH = "$wrapDir;$env:PATH"
 ```
 
-Then run all thirteen host-side suites:
+Then run all sixteen host-side suites:
 
 ```powershell
 pio test -e native
-# Expected: 214 test cases: 214 succeeded
+# Expected: 231 test cases: 231 succeeded
 ```
 
 **Gotcha**: the `$env:PATH` edit and `pio test` must be in the **same** shell
@@ -1110,9 +1112,9 @@ a full connect+drain window), and `event_log_new_fields`. They SKIP rather than
 fail when the battery gate is closed or the queue is empty, since no cycle can
 complete by design.
 
-The v2.3 coverage pass adds 31 more records, taking the suite to **50**:
-**49 passed + 1 skipped** on a loaded device (files queued, GPS fixing), and
-**44 passed + 6 skipped** on an idle one — the six that SKIP by design when no
+The v2.3 coverage pass adds 32 more records, taking the suite to **51**:
+**50 passed + 1 skipped** on a loaded device (files queued, GPS fixing), and
+**45 passed + 6 skipped** on an idle one — the six that SKIP by design when no
 cycle can complete are `sample_count_consistency`, `sync_forces_cycle`,
 `chunked_drain_integrity`, `event_log_new_fields`, `log_writes_after_clear` and
 `multi_chunk_drain`. None of them FAIL on an idle device: a bare queue is a
@@ -1179,8 +1181,8 @@ Nine test-harness details learned from the v2.3 runs and the
   record flap between PASS and FAIL on identical firmware.
 
 `ble_auto_reconnect_ready` SKIPs when the peer is asleep, which moves the idle
-totals between **44 passed + 6 skipped** (peer advertising) and **43 passed +
-7 skipped** (peer asleep) — the same 50 records either way.
+totals between **45 passed + 6 skipped** (peer advertising) and **44 passed +
+7 skipped** (peer asleep) — the same 51 records either way.
 
 ---
 
@@ -2549,8 +2551,8 @@ self-tests must pass. All passed on the current build:
   `phaseSeqOk` / `phaseSeqConnect` (the `phase=` table `main.cpp` now uses),
   `nextGapMs` (5 s drain vs base × ladder) and `selfHealNeeded` (fail count AND
   low heap). The simulator gained a per-chunk drain with injected failures plus a
-  deduplicated phase trace. Totals: native **152/152**, device **50 records /
-  49 passed / 1 skipped** (`multi_chunk_drain` skips on a drained queue). New
+  deduplicated phase trace. Totals: native **152/152**, device **51 records /
+  50 passed / 1 skipped** (`multi_chunk_drain` skips on a drained queue). New
   on-device evidence: `rcState` walks `5 -> 3 -> 4` after `D` + `x`, the per-file
   `chunks=1` reconciles byte-for-byte with `file_bytes`, and the boot banner
   re-appears after `REBOOT` with the uptime restarting from ~3 s.

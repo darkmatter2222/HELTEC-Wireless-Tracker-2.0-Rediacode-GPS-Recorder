@@ -195,6 +195,12 @@ enum SkipReason : uint8_t {
     SkipBattery      = 1,   // VBAT below the gate -> PA would brown out
     SkipNoPending    = 2,   // nothing queued; radio never opened
     SkipDisabled     = 3,   // no complete SSID+URL profile
+    SkipLockBusy     = 4,   // store mutex stayed contended past the retry
+                            // ladder; the pending listing was never
+                            // authoritative, so the queue state is UNKNOWN
+                            // (v3.0-rc2, 409-storm hardening). Like battery
+                            // skips this never touches failedCount_, so it
+                            // cannot ramp the retry ladder.
 };
 
 inline const char* skipName(uint8_t reason) {
@@ -202,6 +208,7 @@ inline const char* skipName(uint8_t reason) {
         case SkipBattery:   return "battery";
         case SkipNoPending: return "no_pending";
         case SkipDisabled:  return "disabled";
+        case SkipLockBusy:  return "lock_busy";
         default:            return "none";
     }
 }

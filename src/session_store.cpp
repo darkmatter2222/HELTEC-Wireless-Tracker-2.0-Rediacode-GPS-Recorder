@@ -3,6 +3,7 @@
 #include "session_paths.h"
 #include "gps_epoch.h"
 #include "disk_gate.h"
+#include "store_gate.h"
 
 #include <LittleFS.h>
 #include "event_log.h"
@@ -367,16 +368,40 @@ const char* SessionStore::backendName() const {
 namespace {
 struct Lock {
     SemaphoreHandle_t s_;
-    explicit Lock(SemaphoreHandle_t s, uint32_t waitMs = 250) : s_(s) {
+    // v3.0-rc2: `maxAttempts > 1` retries the take with the sgate:: backoff
+    // ladder instead of fast-failing on the first busy -- the uploader-path
+    // ops (rotate/list/remove/stream) must never mistake a recorder-held lock
+    // for an empty queue (the 2026-12 409-storm incident). `busyOut`, when
+    // non-null, counts TERMINAL (unrecovered) busy outcomes so the uploader
+    // can distinguish "queue empty" from "listing not authoritative".
+    // Default maxAttempts=1 keeps every existing call site byte-identical.
+    explicit Lock(SemaphoreHandle_t s, uint32_t waitMs = 250,
+                  uint32_t maxAttempts = 1, volatile uint32_t* busyOut = nullptr) : s_(s) {
         // v0.6.0: bounded wait (250 ms by default) instead of portMAX_DELAY. If we genuinely
         // deadlock, the task watchdog will reboot us cleanly in <30 s --
         // better than blocking forever. The warning log makes any real
         // contention visible.
-        if (s_) {
-            if (xSemaphoreTakeRecursive(s_, pdMS_TO_TICKS(waitMs)) != pdTRUE) {
-                if (waitMs) log_w("SessionStore::Lock: busy, refusing unlocked operation");
-                s_ = nullptr;  // skip Give in dtor
+        uint32_t attempts = 0;
+        bool held = false;
+        const bool hadMutex = (s_ != nullptr);
+        if (hadMutex) {
+            for (;;) {
+                if (xSemaphoreTakeRecursive(s_, pdMS_TO_TICKS(waitMs)) == pdTRUE) {
+                    held = true;
+                    break;
+                }
+                ++attempts;
+                if (!sgate::shouldRetryLock(attempts, maxAttempts)) break;
+                const uint32_t d = sgate::lockRetryDelayMs(attempts);
+                log_w("SessionStore::Lock: busy, retry %u/%u in %u ms",
+                      (unsigned)attempts, (unsigned)maxAttempts, (unsigned)d);
+                vTaskDelay(pdMS_TO_TICKS(d));
             }
+        }
+        if (hadMutex && !held) {
+            if (waitMs) log_w("SessionStore::Lock: busy, refusing unlocked operation");
+            if (busyOut) ++(*busyOut);
+            s_ = nullptr;  // skip Give in dtor
         }
     }
     explicit operator bool() const { return s_ != nullptr; }
@@ -883,7 +908,11 @@ int SessionStore::sessionCount() const {
 
 uint32_t SessionStore::rotateForUpload() {
     if (!hasUsableBackend()) return 0;
-    Lock lk(mutex_);
+    // v3.0-rc2 uploader-path op: retry the lock with the sgate ladder so a
+    // recorder-held mutex is waited out, not mistaken for "nothing to do".
+    // The nested listPendingUploads() at the end re-enters this same
+    // recursive mutex inside one task -- safe by design.
+    Lock lk(mutex_, 250, sgate::LOCK_RETRY_MAX_ATTEMPTS, &lockBusyOps_);
     if (!lk || recoveryOnly_) return 0;
     event_log::markPhase("ST_ROT_FOR_UP");
     if (recording_ && sampleCount_ > 0) {
@@ -895,7 +924,10 @@ uint32_t SessionStore::rotateForUpload() {
 }
 
 std::vector<SessionStore::PendingUpload> SessionStore::listPendingUploads() const {
-    Lock lk(mutex_);
+    // v3.0-rc2: retry the lock. An empty result here is AMBIGUOUS by design
+    // (a busy lock also returns {}); the uploader disambiguates it with the
+    // lockBusyOps_ counter, never by guessing.
+    Lock lk(mutex_, 250, sgate::LOCK_RETRY_MAX_ATTEMPTS, &lockBusyOps_);
     if (!lk || recoveryOnly_) return {};
     std::vector<PendingUpload> out;
     if (backend_ == Backend::SdFat) {
@@ -940,7 +972,8 @@ std::vector<SessionStore::PendingUpload> SessionStore::listPendingUploads() cons
 }
 
 bool SessionStore::removePendingUpload(const String& filename) {
-    Lock lk(mutex_);
+    // v3.0-rc2 uploader-path op: retry the lock (see listPendingUploads).
+    Lock lk(mutex_, 250, sgate::LOCK_RETRY_MAX_ATTEMPTS, &lockBusyOps_);
     if (!lk || recoveryOnly_) return false;
     if (filename.length() == 0 || !hasUsableBackend()) return false;
     if (!isPendingFilename(filename)) return false;
@@ -956,7 +989,9 @@ bool SessionStore::removePendingUpload(const String& filename) {
 }
 
 Stream* SessionStore::openPendingUploadStream(const String& filename, size_t& outSizeBytes, size_t offset) {
-    Lock lk(mutex_);
+    // v3.0-rc2 uploader-path op: retry the lock. The returned stream outlives
+    // this lock by design (the upload task reads it chunk-by-chunk).
+    Lock lk(mutex_, 250, sgate::LOCK_RETRY_MAX_ATTEMPTS, &lockBusyOps_);
     if (!lk || recoveryOnly_) return nullptr;
     if ((backend_ == Backend::LittleFs || backend_ == Backend::Sd) && fs_) {
         String path = String(cfg::SESSIONS_DIR) + "/" + filename;

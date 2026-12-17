@@ -120,6 +120,14 @@ public:
     // Rows dropped by the append gate (disk reserve) this boot.
     uint32_t droppedByDiskFull() const { return droppedByDisk_; }
 
+    // v3.0-rc2: uploader-path lock acquisitions that exhausted the bounded
+    // retry ladder (terminal busy, not transient). Only the four retry sites
+    // (rotateForUpload / listPendingUploads / removePendingUpload /
+    // openPendingUploadStream) increment it, and those are called exclusively
+    // from wifi_uploader.cpp, so delta-detection around an uploader call is
+    // contamination-free. Monotonic since boot.
+    uint32_t lockBusyOps() const { return lockBusyOps_; }
+
     // ---------------------------------------------------------------------
     // Upload integration (called by WifiUploader on core 0).
     // ---------------------------------------------------------------------
@@ -177,6 +185,10 @@ private:
     volatile uint32_t sampleCount_ = 0;
     volatile uint32_t lifetimeSamples_ = 0;   // monotonic since boot, never reset on rotate
     uint32_t droppedByDisk_ = 0;     // rows dropped by the disk-reserve gate (v2.4)
+    // v3.0-rc2: terminal lock-busy count for the uploader-path retry sites.
+    // mutable because listPendingUploads() is const but must still be able
+    // to record a terminal busy; single writer (uploader task, core 0).
+    mutable volatile uint32_t lockBusyOps_ = 0;
     // Cached used-bytes for the 1 Hz append gate: a live usedBytes() query
     // walks every file's CTZ metadata, which is too heavy per sample. The
     // cache is re-queried on boot and after structural changes (rotate /

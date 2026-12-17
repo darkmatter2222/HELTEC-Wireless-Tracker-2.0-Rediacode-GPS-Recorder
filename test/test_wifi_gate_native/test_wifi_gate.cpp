@@ -437,6 +437,8 @@ void test_skip_names(void) {
     TEST_ASSERT_EQUAL_STRING("battery",    wgate::skipName(wgate::SkipBattery));
     TEST_ASSERT_EQUAL_STRING("no_pending", wgate::skipName(wgate::SkipNoPending));
     TEST_ASSERT_EQUAL_STRING("disabled",   wgate::skipName(wgate::SkipDisabled));
+    TEST_ASSERT_EQUAL_STRING("lock_busy",  wgate::skipName(wgate::SkipLockBusy));
+    TEST_ASSERT_EQUAL_UINT8(4, (uint8_t)wgate::SkipLockBusy);   // pin the wire value
     TEST_ASSERT_EQUAL_STRING("none",       wgate::skipName(200));   // out of range
 }
 

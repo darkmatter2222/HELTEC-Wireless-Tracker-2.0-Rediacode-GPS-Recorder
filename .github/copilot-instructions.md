@@ -34,10 +34,10 @@ Every session must have its own dedicated git branch.
 
 | # | Command | Expected |
 |---|---------|----------|
-| 1 | `pio test -e native` | `214 test cases: 214 succeeded` across 15 suites |
-| 2 | `pio run -e heltec_tracker_v2` *(only if any `src/` file changed)* | `SUCCESS` (RAM ≈ 16.8 %, Flash ≈ 59.7 %) |
+| 1 | `pio test -e native` | `231 test cases: 231 succeeded` across 16 suites |
+| 2 | `pio run -e heltec_tracker_v2` *(only if any `src/` file changed)* | `SUCCESS` (RAM ≈ 16.8 %, Flash ≈ 60.4 %) |
 | 3 | `pio run -e heltec_tracker_v2 -t upload --upload-port COM3` | `Hard resetting via RTS pin...` |
-| 4 | `python scripts\test_device.py --port COM3` | **0 failed** out of 50 records |
+| 4 | `python scripts\test_device.py --port COM3` | **0 failed** out of 51 records |
 | 5 | `python scripts\test_api_ingest.py` + `python scripts\test_api_recompute.py` *(if `api/` changed)* | both exit 0 |
 | 6 | `python scripts\render_screens.py` *(if a TFT layout changed)* | `Done — 6 PNG files in docs/screens/` |
 

@@ -11,6 +11,7 @@
 #include "config.h"
 #include "event_log.h"
 #include "session_store.h"
+#include "store_gate.h"
 #include "secrets.h"
 #include "delivery.h"
 #include "tracker_ca.h"
@@ -345,11 +346,15 @@ void WifiUploader::disconnectWifi() {
 
 bool WifiUploader::reportFailure(const char* reason, int source) {
     result_ = reason;
-    char msg[176];
-    snprintf(msg, sizeof(msg), "fail=%s net=%s ack=%u/%u chunks=%u http=%d link=%d reason=%u heap=%u",
+    // v3.0-rc2: 176 -> 192 to fit the lockBusy= field. It exposes the
+    // store's terminal lock-busy counter so a failure trace can be
+    // correlated with mutex contention without a second command.
+    char msg[192];
+    snprintf(msg, sizeof(msg), "fail=%s net=%s ack=%u/%u chunks=%u http=%d link=%d reason=%u heap=%u lockBusy=%u",
              reason, activeNet() == ActiveNet::Remote ? "remote" : "home",
              (unsigned)ackBytes_, (unsigned)fileBytes_, (unsigned)lastChunks_,
-             lastHttpStatus_, (int)WiFi.status(), (unsigned)disconnectReason(), (unsigned)ESP.getFreeHeap());
+             lastHttpStatus_, (int)WiFi.status(), (unsigned)disconnectReason(), (unsigned)ESP.getFreeHeap(),
+             (unsigned)(store_ ? store_->lockBusyOps() : 0));
     Serial.printf("[UPLOAD] %s\n", msg);
     TRACK_EVENT("UPLOAD", "cycle=%u trace=%s origin=wifi_uploader.cpp:%d %s",
                 (unsigned)cycle_, trace_, source, msg);
@@ -526,8 +531,34 @@ uint32_t WifiUploader::runOnce() {
     // the ungated path can report the backlog size, and the rotate decision
     // below needs only one listing. Read-only, so the "no pending -> never
     // open the radio" optimization is unchanged.
+    //
+    // v3.0-rc2: an EMPTY listing is only trusted when the store lock was not
+    // terminally busy during it. In the 2026-12 incident the recorder's
+    // append() held mutex_ while listPendingUploads() returned {} for a
+    // non-empty queue; the uploader concluded "nothing queued" and later
+    // re-POSTed files the server already held (409 storm). The store-side
+    // retry lock absorbs transient contention; the bounded relist below is
+    // the second line of defense and the terminal lock_busy skip after the
+    // battery gate is the last resort.
+    uint32_t busyMark = store_->lockBusyOps();
     auto pending = store_->listPendingUploads();
-    queued_ = pending.size();
+    for (uint32_t relists = 0;
+         pending.empty() && store_->lockBusyOps() != busyMark
+         && sgate::shouldRelistEmpty(relists, sgate::EMPTY_RELIST_MAX);
+         ++relists) {
+        vTaskDelay(pdMS_TO_TICKS(sgate::RELIST_DELAY_MS));
+        esp_task_wdt_reset();   // pet during the relist pause (WDT window arithmetic)
+        busyMark = store_->lockBusyOps();
+        pending = store_->listPendingUploads();
+    }
+    // Publish queued_ only when the listing is authoritative (predicate
+    // lives in store_gate.h so the native suite pins it): a non-empty result
+    // always means the lock was acquired; an empty result is trusted only if
+    // no terminal busy was recorded during the window. Untrusted -> leave
+    // queued_ at its last known value instead of overwriting it with a guess
+    // (the terminal skip below keeps the cycle honest regardless).
+    if (sgate::listingAuthoritative(pending.empty(), busyMark, store_->lockBusyOps()))
+        queued_ = pending.size();
     size_t pendingBytes = 0;
     for (const auto& p : pending) pendingBytes += p.sizeBytes;
 
@@ -547,6 +578,27 @@ uint32_t WifiUploader::runOnce() {
                  (double)trackerLastVbat(), (double)cfg::VBAT_MIN_FOR_WIFI,
                  (double)cfg::VBAT_GATE_FLOOR,
                  (unsigned)charging_, (unsigned)pending.size(), (unsigned)pendingBytes);
+        Serial.printf("[WIFI] %s -- recording continues\n", msg);
+        TRACK_EVENT("WIFI", "cycle=%u %s", (unsigned)cycle_, msg);
+        return 0;
+    }
+
+    // v3.0-rc2: terminal lock-busy. The queue listing was never
+    // authoritative (empty + a terminal busy recorded during the window),
+    // so we must NOT conclude "nothing to do" -- that guess caused the
+    // 409 storm. The negation of the SAME listingAuthoritative() predicate
+    // that guards the queued_ publish above, so the two can never disagree.
+    // Like a battery skip, this does not touch failedCount_/consecutiveFailures_
+    // (contention is not a link failure, so it cannot ramp the retry ladder)
+    // and does not touch uploadedCount_ either.
+    if (!sgate::listingAuthoritative(pending.empty(), busyMark, store_->lockBusyOps())) {
+        result_ = "lock_busy";
+        lastSkipReason_ = wgate::SkipLockBusy;
+        lastSkipMv_     = -1;
+        char msg[96];
+        snprintf(msg, sizeof(msg),
+                 "skip=lock_busy pend_unknown busyOps=%u heap_free=%u",
+                 (unsigned)store_->lockBusyOps(), (unsigned)ESP.getFreeHeap());
         Serial.printf("[WIFI] %s -- recording continues\n", msg);
         TRACK_EVENT("WIFI", "cycle=%u %s", (unsigned)cycle_, msg);
         return 0;
