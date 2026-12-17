@@ -101,8 +101,13 @@ private:
 
     bool connectWifi();
     bool preferRemote_ = false;
-    String resumeFile_;
-    size_t resumeOffset_ = 0;
+    struct Deferred { String name; uint32_t until = 0; };
+    Deferred deferred_[8];
+    unsigned deferredSlot_ = 0;
+    volatile bool known_ = false;
+    volatile uint32_t reviews_ = 0, deferredCount_ = 0, bytesPerSec_ = 0;
+    volatile uint32_t lastNet_ = 0, cleanCycle_ = 0, cleanNet_ = 0;
+    char fileHash_[65] = {};
     volatile size_t queued_ = 0;
     volatile size_t ackBytes_ = 0, fileBytes_ = 0;
     const char* volatile result_ = "idle";
@@ -111,6 +116,13 @@ private:
     bool reportFailure(const char* reason, int source);
 public:
     uint8_t disconnectReason() const;
+    bool known() const { return known_; }
+    uint32_t reviews() const { return reviews_; }
+    uint32_t deferredCount() const { return deferredCount_; }
+    uint32_t rate() const { return bytesPerSec_; }
+    uint32_t lastNet() const { return lastNet_; }
+    uint32_t cleanNet() const { return cleanNet_; }
+    uint32_t cleanCycle() const { return cleanCycle_; }
     size_t queued() const { return queued_; }
     size_t ackBytes() const { return ackBytes_; }
     size_t fileBytes() const { return fileBytes_; }

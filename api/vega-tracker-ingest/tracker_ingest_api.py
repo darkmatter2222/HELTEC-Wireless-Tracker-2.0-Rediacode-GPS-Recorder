@@ -187,7 +187,8 @@ BACKUPS_COLL      = "tracker_backups"    # telemetry: one doc per backup attempt
 UPLOADS_COLL      = "tracker_uploads"    # one doc per POST /ingest/csv call
 MISSIONS_COLL     = "tracker_missions"   # Explorer: planned exploration zones
 ANALYSES_COLL    = "tracker_analyses"   # Explorer: stored analysis results (rolling 10)
-API_VERSION       = "0.9.2"
+API_VERSION       = "0.10.0"
+ARCHIVE = "file-v1"
 MAX_BODY_BYTES    = int(os.getenv("MAX_BODY_BYTES", str(8 * 1024 * 1024)))   # 8 MB
 INGEST_BATCH_SIZE = int(os.getenv("INGEST_BATCH_SIZE", "1000"))
 # Cap on rows fetched by POST /export/time-range so a wide range cannot
@@ -253,6 +254,14 @@ async def lifespan(app: FastAPI):
         [("status", 1), ("createdAt", -1)], name="mission_status_ts"
     )
 
+    # File chunks double as restart checkpoints. Only completed, verified
+    # chunks participate. Keep raw CSV separate from the map's unique index.
+    archive = db[SAMPLES_COLL + "_archive"].with_options(
+        write_concern=pymongo.write_concern.WriteConcern(w="majority", j=True, wtimeout=10000))
+    archive.create_index([("transfer", 1), ("offset", 1)], unique=True)
+    archive.create_index([("sessionId", 1), ("conflicts", -1)])
+    archive.create_index([("fileSHA256", 1), ("verified", 1)])
+    app.state.archive = archive
     app.state.mongo    = client
     app.state.db       = db
     app.state.samples  = samples
@@ -439,6 +448,8 @@ def health():
         content={
             "status":  "healthy" if mongo_ok else "degraded",
             "mongo":   mongo_ok,
+            "delivery": ARCHIVE,
+            "source": _source_id,
             "version": API_VERSION,
         },
         status_code=200 if mongo_ok else 503,
@@ -1049,6 +1060,7 @@ def purge_session(session_id: str, confirm: str = Query(default="")):
                 " Call DELETE /sessions/{id} before purging."
             ),
         )
+    app.state.archive.delete_many({"sessionId": session_id})
     samples_del = app.state.samples.delete_many({"sessionId": session_id})
     app.state.sessions.delete_one({"sessionId": session_id})
     log.warning("PURGED session %s (%d samples removed)", session_id, samples_del.deleted_count)
@@ -1803,7 +1815,7 @@ def admin_daily_stats(days: int = 90, tz: str = "America/New_York"):
     return list(app.state.uploads.aggregate(pipeline))
 
 
-def _checked_chunk(body, digest, tracker, docs, rejected):
+def _checked_chunk(body, digest, tracker, docs, rejected, archive=False):
     """Only the opt-in receipt protocol enforces the complete tracker schema."""
     if not tracker or not hmac.compare_digest(hashlib.sha256(body).hexdigest(), digest):
         raise HTTPException(400, "missing tracker or digest mismatch")
@@ -1823,7 +1835,7 @@ def _checked_chunk(body, digest, tracker, docs, rejected):
     for line, doc in zip(lines, docs):
         cols = line.split(",")
         ts = doc["timestampMs"]
-        if (len(cols) != 12 or not cols[0].isdigit() or ts in stamps
+        if (len(cols) != 12 or not cols[0].isdigit() or (ts in stamps and not archive)
                 or ts > int(time.time() * 1000) + 86400000
                 or not doc.get("deviceId")):
             raise HTTPException(422, "invalid or repeated sample identity")
@@ -1842,18 +1854,119 @@ def _checked_chunk(body, digest, tracker, docs, rejected):
                     raise HTTPException(422, "invalid number")
 
 
-def _confirm_chunk(collection, session, docs):
-    # A unique-index collision is only a retry when the stored payload matches.
-    expected = {d["timestampMs"]: d for d in docs}
-    stored = collection.find({"sessionId": session, "timestampMs": {"$in": list(expected)}})
-    for row in stored:
-        source = expected.pop(row["timestampMs"], None)
-        if source is None or any(row.get(k) != source.get(k) for k in
-                ("trackerId", "deviceId", "uSvPerHour", "cps", "latitude", "longitude",
-                 "speedKph", "bearingDeg", "altitudeM", "hdop", "accuracyM", "event")):
-            raise HTTPException(409, "conflicting stored sample")
-    if expected:
-        raise HTTPException(503, "unconfirmed rows")
+def _compare_rows(collection, session, docs, *, allow_missing=False):
+    # Preserve all occurrences, including a GPS transition and sample at one ms.
+    expected = list({doc["timestampMs"] for doc in docs})
+    stored = {row["timestampMs"]: row for row in collection.find(
+        {"sessionId": session, "timestampMs": {"$in": expected}})}
+    conflicts = []
+    for index, source in enumerate(docs):
+        row = stored.get(source["timestampMs"])
+        if row is None:
+            if allow_missing:
+                continue
+            raise HTTPException(503, "unconfirmed rows")
+        if any(row.get(k) != source.get(k) for k in
+               ("trackerId", "deviceId", "uSvPerHour", "cps", "latitude", "longitude",
+                "speedKph", "bearingDeg", "altitudeM", "hdop", "accuracyM", "event", "loc")):
+            conflicts.append(index)
+    return conflicts
+
+
+def _file_context(headers, session, tracker, offset, body):
+    file_hash = headers.get("x-file-sha256", "")
+    length = headers.get("x-file-bytes", "")
+    if (not tracker or not re.fullmatch("[0-9a-f]{64}", file_hash)
+            or not re.fullmatch("[1-9][0-9]{0,7}", length) or offset is None):
+        raise HTTPException(400, "invalid file envelope")
+    length = int(length)
+    if length > 16*1024*1024 or not body or len(body) > 32768:
+        raise HTTPException(413, "file or chunk too large")
+    transfer = hashlib.sha256(f"{session}\0{tracker}\0{file_hash}\0{length}".encode()).hexdigest()
+    return dict(transfer=transfer, fileSHA256=file_hash, fileBytes=length,
+                trackerId=tracker, sessionId=session)
+
+
+def _cursor(ctx):
+    # Repeat the final chunk on lost final ACK so the file is reverified.
+    cursor = 0
+    for part in app.state.archive.find({"transfer": ctx["transfer"]},
+                                       {"offset": 1, "end": 1}).sort("offset", 1):
+        if part["offset"] != cursor or part["end"] >= ctx["fileBytes"]:
+            break
+        cursor = part["end"]
+    return cursor
+
+
+def _check_position(ctx, offset, body, digest):
+    end = offset + len(body)
+    coll = app.state.archive
+    key = {"transfer": ctx["transfer"]}
+    if end > ctx["fileBytes"] or (offset and not coll.find_one({**key, "end": offset}, {"_id": 1})):
+        raise HTTPException(409, "missing predecessor or invalid length")
+    old = coll.find_one({**key, "offset": offset})
+    if old and (old["digest"] != digest or old["data"] != body):
+        raise HTTPException(409, "different chunk at committed offset")
+
+
+def _archive(ctx, offset, body, digest, conflicts, docs):
+    # Metadata and canonical rows have already been written.
+    # The append-only chunk is the commit point. A dropped reply is safe to replay.
+    coll = app.state.archive
+    key = {"transfer": ctx["transfer"], "offset": offset}
+    end = offset + len(body)
+    record = {**ctx, **key, "end": end, "data": body, "digest": digest,
+              "receivedAt": int(time.time()*1000), "requestId": _request_id.get(),
+              "conflicts": len(conflicts), "conflictRows": conflicts,
+              "rows": len(docs)}
+    coll.update_one(key, {"$setOnInsert": record}, upsert=True)
+    stored = coll.find_one(key)
+    if not stored or stored["data"] != body or stored["end"] != end:
+        raise HTTPException(503, "archive readback failed")
+    headers = {"X-Tracker-Protocol": ARCHIVE, "X-Tracker-Receipt": digest,
+               "X-Tracker-Review": str(stored["conflicts"])}
+    if end == ctx["fileBytes"]:
+        checksum = hashlib.sha256()
+        pos = reviews = rows = 0
+        for part in coll.find({"transfer": ctx["transfer"]}).sort("offset", 1):
+            if part["offset"] != pos:
+                raise HTTPException(409, "archive gap")
+            checksum.update(part["data"])
+            pos += len(part["data"])
+            reviews += part["conflicts"]
+            rows += part["rows"]
+        if pos != end or checksum.hexdigest() != ctx["fileSHA256"]:
+            raise HTTPException(409, "whole file mismatch")
+        coll.update_one(key, {"$set": {"verified": True, "fileConflicts": reviews,
+                                       "fileRows": rows}})
+        headers.update({"X-File-Receipt": ctx["fileSHA256"], "X-Tracker-Review": str(reviews)})
+        log.info("file_verified hash=%s bytes=%d rows=%d review=%d",
+                 ctx["fileSHA256"], end, rows, reviews)
+    return headers
+
+
+@app.get("/delivery/{digest}")
+def delivery_proof(digest: str):
+    """Re-read the archive for a known digest. Never return GPS or raw bytes."""
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        raise HTTPException(400, "invalid digest")
+    coll = app.state.archive
+    final = coll.find_one({"fileSHA256": digest, "verified": True})
+    if not final:
+        raise HTTPException(404, "no completed transfer")
+    checksum = hashlib.sha256()
+    pos = rows = review = 0
+    for part in coll.find({"transfer": final["transfer"]}).sort("offset", 1):
+        if part["offset"] != pos:
+            raise HTTPException(409, "archive gap")
+        checksum.update(part["data"])
+        pos += len(part["data"])
+        rows += part["rows"]
+        review += part["conflicts"]
+    if pos != final["fileBytes"] or checksum.hexdigest() != digest:
+        raise HTTPException(409, "archive mismatch")
+    return JSONResponse({"sha256": digest, "bytes": pos, "rows": rows, "review": review},
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.post("/ingest/csv")
@@ -1887,16 +2000,30 @@ async def ingest_csv(
     offset = int(raw_offset) if re.fullmatch(r"[0-9]{1,10}", raw_offset) else None
     log.info("ingest_begin fw=%s bytes=%d offset=%s hash=%s",
              (x_firmware or "-")[:32], len(body), offset, hashlib.sha256(body).hexdigest()[:12])
-    stage = "parse"
-
+    protocol = request.headers.get("x-tracker-protocol")
+    if (protocol and protocol != ARCHIVE) or (x_firmware == "3.0-rc3" and protocol != ARCHIVE):
+        raise HTTPException(400, "file protocol required")
+    ctx = None
+    stage = "envelope"
     try:
+        if protocol:
+            ctx = _file_context(request.headers, x_session_id, x_tracker_id, offset, body)
+            if not digest or hashlib.sha256(body).hexdigest() != digest:
+                raise HTTPException(400, "missing or mismatched digest")
+            if request.headers.get("x-tracker-probe") == "1":
+                if offset != 0 or body != b"?":
+                    raise HTTPException(400, "invalid probe")
+                return JSONResponse({"protocol": ARCHIVE}, headers={
+                    "X-Tracker-Protocol": ARCHIVE, "X-Tracker-Next": str(_cursor(ctx))})
+            _check_position(ctx, offset, body, digest)
+        stage = "parse"
         text = body.decode("utf-8", errors="replace")
         docs, rejected = _parse_csv(text, x_session_id, x_device_id, x_tracker_id, x_firmware)
 
         receipt = {}
         if digest is not None:
             stage = "validate"
-            _checked_chunk(body, digest, x_tracker_id, docs, rejected)
+            _checked_chunk(body, digest, x_tracker_id, docs, rejected, bool(ctx))
             receipt = {"X-Tracker-Receipt": digest}
 
         if not docs and rejected > 0:
@@ -1911,6 +2038,10 @@ async def ingest_csv(
             # Header-only upload accepted: valid request with no data rows
             # (e.g., a day file that was created but had zero GPS samples).
             # This prevents the device from looping forever on a stuck 107-byte file.
+            if ctx:
+                if offset or len(body) != ctx["fileBytes"]:
+                    raise HTTPException(422, "header without data")
+                receipt = _archive(ctx, offset, body, digest, [], [])
             log.info("ingest sessionId=%s header-only upload (0 data rows)", x_session_id)
             return JSONResponse(
                 content={
@@ -1928,11 +2059,23 @@ async def ingest_csv(
         if not docs:
             raise HTTPException(status_code=400, detail="no parseable rows")
 
+        if digest and not ctx and _compare_rows(app.state.samples, x_session_id, docs, allow_missing=True):
+            raise HTTPException(409, "conflicting stored sample")
         stage = "insert"
-        inserted, duplicates = _bulk_insert(app.state.samples, docs)
+        # Ordered first occurrence wins inside a chunk, even with unordered Mongo writes.
+        unique = {}
+        for doc in docs:
+            unique.setdefault(doc["timestampMs"], doc)
+        inserted, duplicates = _bulk_insert(app.state.samples, list(unique.values()) if ctx else docs)
+        conflicts = []
         if digest is not None:
             stage = "confirm"
-            _confirm_chunk(app.state.samples, x_session_id, docs)
+            conflicts = _compare_rows(app.state.samples, x_session_id, docs)
+            if conflicts and not ctx:
+                raise HTTPException(409, "conflicting stored sample")
+            if conflicts:
+                log.warning("conflict_preserve rows=%d firstIndex=%d", len(conflicts), conflicts[0])
+            duplicates = len(docs) - inserted - len(conflicts)
 
         now_ms = int(time.time() * 1000)
         # first_ts/last_ts computed ONLY from the validated (>= MIN_VALID_TS_MS) docs.
@@ -1957,6 +2100,9 @@ async def ingest_csv(
         # but still-valid timestamp is fine (correct early boundary).  But we
         # must never let pre-2020 values reach here -- filtered above.
         stage = "metadata"
+        # Never increment a counter for a partially committed retry. The indexed
+        # count also repairs a stale session left by a previous mixed 409.
+        counts = {"samples": app.state.samples.count_documents({"sessionId": x_session_id})} if digest else {}
         app.state.sessions.update_one(
             {"sessionId": x_session_id},
             {
@@ -1968,8 +2114,8 @@ async def ingest_csv(
                     "lastIngestMs":  now_ms,
                 },
                 "$min": {"firstTsMs": first_ts, "firstIngestMs": now_ms},
-                "$max": {"lastTsMs":  last_ts},
-                "$inc": {"samples":  inserted, "uploads": 1},
+                "$max": {"lastTsMs": last_ts, **counts},
+                "$inc": {"uploads": 1, **({} if digest else {"samples": inserted})},
                 "$setOnInsert": {"createdMs": now_ms},
             },
             upsert=True,
@@ -1983,16 +2129,16 @@ async def ingest_csv(
             int((time.monotonic() - _t0) * 1000),
         )
 
-        # Repair totals on retry if a previous call committed rows and
-        # then failed before writing its session metadata.
-        if digest is not None and duplicates:
-            actual = app.state.samples.count_documents({"sessionId": x_session_id})
-            app.state.sessions.update_one({"sessionId": x_session_id},
-                                          {"$max": {"samples": actual}})
-
         # Record one document per upload call for the upload-history UI.
         stage = "history"
+        if ctx:
+            stage = "archive"
+            receipt = _archive(ctx, offset, body, digest, conflicts, docs)
+            stage = "history"
         app.state.uploads.insert_one({
+            "fileSHA256": ctx["fileSHA256"] if ctx else None,
+            "fileVerified": "X-File-Receipt" in receipt,
+            "rowsForReview": len(conflicts),
             "requestId": _request_id.get(),
             "offsetBytes": offset,
             "sessionId":    x_session_id,
@@ -2021,6 +2167,7 @@ async def ingest_csv(
             "rejected":    rejected,
             "inserted":    inserted,
             "duplicates":  duplicates,
+            "forReview": len(conflicts),
             "firstTsMs":   first_ts,
             "lastTsMs":    last_ts,
         }, headers=receipt)

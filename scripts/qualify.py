@@ -37,6 +37,7 @@ class EvidencePort:
     def __init__(self, port, output):
         self.port = port
         self.output = output
+        self.delivered = []
 
     def write(self, data):
         return self.port.write(data)
@@ -44,7 +45,11 @@ class EvidencePort:
     def readline(self):
         raw = self.port.readline()
         line = raw.decode("utf8", "replace").strip()
-        if line.startswith(("[DIAG] ", "[INPUT] ", "[POST] ", "[UPLOAD] ", "[LOG] ",
+        if line.startswith("[DELIVERED] "):
+            fields = dict(re.findall(r"(\w+)=([^ ]+)", line))
+            if re.fullmatch("[0-9a-f]{64}", fields.get("hash","")):
+                self.delivered.append(fields)
+        if line.startswith(("[VERIFIED] ", "[DELIVERED] ", "[DIAG] ", "[INPUT] ", "[POST] ", "[UPLOAD] ", "[LOG] ",
                             "Backtrace:", "Guru Meditation Error:", "ELF file SHA256:")) or (
                 re.match(r"^\d+,\d+,[A-Z_]+,", line) and "boot=" in line):
             self.output.write(json.dumps({"utc": datetime.now(timezone.utc).isoformat(),
@@ -74,7 +79,9 @@ def diagnostic(port, timeout=4):
         try:
             for key in ("input", "lost", "sampleDrops", "diskDrops", "recovery", "storage",
                         "screen", "events", "uptime", "dispatchMax", "pollMax", "uploaded",
-                        "failed", "ack", "total", "http", "enabled", "pending", "samples", "journal", "logLost", "clipped"):
+                        "failed", "ack", "total", "http", "enabled", "pending", "samples", "journal", "logLost", "clipped",
+                        "known", "clean", "cleanNet", "review", "retained", "recorded",
+                        "ble", "fix", "minHeap", "largest"):
                 fields[key] = int(fields[key])
         except (ValueError, KeyError):
             port.write(b"DIAG\n")
@@ -133,7 +140,9 @@ def exercise(port, taps, seconds, sync, log):
     if previous["dispatchMax"] > 100 or previous["pollMax"] > 30:
         raise RuntimeError("Input timing budget exceeded, see diagnostics")
     if sync and (previous["uploaded"] <= before["uploaded"] or
-                 previous["failed"] != before["failed"] or previous["pending"]):
+                 previous["failed"] != before["failed"] or previous["pending"] or
+                 previous["clean"] <= before["clean"] or not previous["known"] or
+                 previous["retained"] or previous["review"] != before["review"]):
         raise RuntimeError("No clean verified drain in observation window")
     return {"first": before, "last": previous, "synthetic_taps": taps,
             "sync": "verified" if sync else "not requested"}

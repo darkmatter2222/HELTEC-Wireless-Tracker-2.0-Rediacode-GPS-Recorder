@@ -59,7 +59,9 @@ static std::atomic<uint8_t> lastReason{0};
 uint8_t WifiUploader::disconnectReason() const { return lastReason.load(); }
 
 void WifiUploader::begin(SessionStore* store) {
-    queued_ = store->listPendingUploads().size();
+    bool valid;
+    queued_ = store->listPendingUploads(valid).size();
+    known_ = valid;
     WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
         const uint8_t reason = info.wifi_sta_disconnected.reason;
         if (reason != WIFI_REASON_ASSOC_LEAVE) lastReason = reason;
@@ -280,7 +282,9 @@ bool WifiUploader::connectWifi() {
     WiFi.disconnect(false, false);
     vTaskDelay(pdMS_TO_TICKS(wgate::CONNECT_SETTLE_MS));   // brief settle before begin()
 
-    // Prefer the last successful endpoint, starting with home.
+    // Home first on every normal cycle. A failed service gets one alternate-first cycle.
+    const bool alternate = preferRemote_;
+    preferRemote_ = false;
     const bool hasHome   = hasProfile(secrets::WIFI_SSID,   secrets::INGEST_URL);
     const bool hasRemote = hasProfile(secrets::WIFI_SSID2,  secrets::INGEST_URL2);
     const int  nProfiles = (hasHome ? 1 : 0) + (hasRemote ? 1 : 0);
@@ -296,7 +300,7 @@ bool WifiUploader::connectWifi() {
     uint32_t elapsed  = 0;
     int      status   = 0;
     for (int i = 0; i < 2; ++i) {
-        const bool remote = (i == 0) == preferRemote_;
+        const bool remote = (i == 0) == alternate;
         if (remote ? !hasRemote : !hasHome) continue;
         Serial.printf("[WIFI] cycle=%u profile=%s\n", (unsigned)cycle_, remote ? "remote" : "home");
         if (!tryConnect(remote ? secrets::WIFI_SSID2 : secrets::WIFI_SSID,
@@ -313,7 +317,7 @@ bool WifiUploader::connectWifi() {
             activeIngestUser_ = secrets::INGEST_USER;
             activeIngestPass_ = secrets::INGEST_PASS;
         }
-        preferRemote_ = remote;
+        lastNet_ = activeNet_;
         char link[80];
         snprintf(link, sizeof(link), "connected net=%s ms=%u rssi=%d channel=%d",
                  remote ? "remote" : "home", (unsigned)elapsed, WiFi.RSSI(), WiFi.channel());
@@ -370,13 +374,9 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
     strcpy(trace_, "none");
     event_log::markRequest(cycle_, 0);
     event_log::markUpload(0, expectedBytes);
-    TRACK_EVENT("FILE", "cycle=%u file=%s bytes=%u resume=%u", (unsigned)cycle_,
-                filename.c_str(), (unsigned)expectedBytes,
-                (unsigned)(resumeFile_ == filename ? resumeOffset_ : 0));
     if (!expectedBytes || !sessionId.length()) return reportFailure("empty", __LINE__);
-    const bool resume = resumeFile_ == filename && resumeOffset_ < expectedBytes;
-    size_t ack = resume ? resumeOffset_ : 0;
-    ackBytes_ = ack;
+    size_t ack = 0;
+    bytesPerSec_ = 0;
     size_t fileSize = 0;
     Stream* stream = store_->openPendingUploadStream(filename, fileSize, ack);
     struct Close {
@@ -391,14 +391,45 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
         fileSize = fallback.length();
     }
     if (fileSize != expectedBytes) return reportFailure("length", __LINE__);
-    std::unique_ptr<uint8_t[]> buf(new(std::nothrow) uint8_t[cfg::UPLOAD_CHUNK_BYTES]);
+    const bool tls = isHttpsUrl(activeIngestUrl_);
+    size_t capacity = delivery::capacity(!tls && activeNet() == ActiveNet::Home,
+                                        ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    std::unique_ptr<uint8_t[]> buf(new(std::nothrow) uint8_t[capacity]);
+    if (!buf && capacity > cfg::UPLOAD_CHUNK_BYTES) {
+        capacity = cfg::UPLOAD_CHUNK_BYTES;
+        buf.reset(new(std::nothrow) uint8_t[capacity]);
+    }
     if (!buf) return reportFailure("memory", __LINE__);
 
+    // Hash sealed contents, not the day or rollover filename. An identifier
+    // reused after a reboot must never inherit a different trip's cursor.
+    result_ = "hashing";
+    mbedtls_sha256_context context;
+    mbedtls_sha256_init(&context);
+    uint8_t fileDigest[32];
+    bool hashed = mbedtls_sha256_starts_ret(&context, 0) == 0;
+    for (size_t pos=0; hashed && pos<fileSize;) {
+        const size_t n = std::min(capacity, fileSize-pos);
+        if (stream && stream->readBytes((char*)buf.get(), n) != n) {
+            hashed = false;
+            break;
+        }
+        hashed = mbedtls_sha256_update_ret(&context,
+            stream ? buf.get() : (const uint8_t*)fallback.c_str()+pos, n) == 0;
+        pos += n;
+        esp_task_wdt_reset();
+        vTaskDelay(1);
+    }
+    hashed = hashed && mbedtls_sha256_finish_ret(&context, fileDigest) == 0;
+    mbedtls_sha256_free(&context);
+    if (!hashed) return reportFailure("hash_read", __LINE__);
+    for (unsigned i=0; i<32; ++i) snprintf(fileHash_+2*i, 3, "%02x", fileDigest[i]);
+    TRACK_EVENT("FILE", "cycle=%u file=%s bytes=%u hash=%s capacity=%u",
+                (unsigned)cycle_, filename.c_str(), (unsigned)fileSize, fileHash_, (unsigned)capacity);
     // Transports outlive HTTPClient even on early exits and keep-alive.
     WiFiClient plain;
     WiFiClientSecure secure;
     HTTPClient http;
-    const bool tls = isHttpsUrl(activeIngestUrl_);
     event_log::markUpload(ack, expectedBytes);
     if (tls) {
         if (time(nullptr) < 1700000000) {
@@ -417,8 +448,13 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
     http.setConnectTimeout(10000);
     http.setTimeout(15000);
     if (activeIngestUser_) http.setAuthorization(activeIngestUser_, activeIngestPass_);
-    const char* keys[] = {"X-Tracker-Receipt"};
-    http.collectHeaders(keys, 1);
+    const char* keys[] = {"X-Tracker-Receipt", "X-File-Receipt", "X-Tracker-Protocol",
+                          "X-Tracker-Next", "X-Tracker-Review"};
+    http.collectHeaders(keys, sizeof(keys)/sizeof(keys[0]));
+    http.setReuse(true);
+    bool probing = false;
+    const uint32_t started = millis();
+    size_t wireBytes = 0;
     size_t offset = ack;
     const char* failure = "transport";
     auto read = [&](uint8_t* dst, size_t size) -> size_t {
@@ -442,6 +478,10 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
                  (unsigned)cycle_, (unsigned)request_);
         event_log::markRequest(cycle_, request_);
         http.addHeader("X-Request-ID", trace_);
+        http.addHeader("X-Tracker-Protocol", "file-v1");
+        http.addHeader("X-File-SHA256", fileHash_);
+        http.addHeader("X-File-Bytes", String((unsigned)fileSize));
+        http.addHeader("X-Tracker-Probe", probing ? "1" : "0");
         http.addHeader("X-Tracker-Offset", String((unsigned)start));
         http.addHeader("Content-Type", "text/csv");
         http.addHeader("X-Session-Id", sessionId);
@@ -463,7 +503,15 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
             client.stop();
         }
         esp_task_wdt_reset();
-        const bool ok = delivery::verified(code, digest, receipt.c_str());
+        const String protocol = http.header("X-Tracker-Protocol");
+        if (probing) {
+            failure = code <= 0 ? "transport" : code == 200 ? "receipt" : "http";
+            return code == 200 && protocol == "file-v1" &&
+                   delivery::cursor(http.header("X-Tracker-Next").c_str(), fileSize, ack);
+        }
+        const bool final = start+n == fileSize;
+        const bool ok = delivery::fileReceipt(code, protocol.c_str(), digest, receipt.c_str(),
+                                               final, fileHash_, http.header("X-File-Receipt").c_str());
         Serial.printf("[UPLOAD] trace=%s net=%s offset=%u size=%u http=%d verified=%d ms=%u rssi=%d\n",
                       trace_, tls ? "tls" : "lan", (unsigned)start, (unsigned)n, code,
                       (int)ok, (unsigned)(millis() - t0), WiFi.RSSI());
@@ -474,6 +522,15 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
             failure = code <= 0 ? "transport" : code == 200 ? "receipt" : "http";
             return false;
         }
+        wireBytes += n;
+        bytesPerSec_ = (uint32_t)(wireBytes * 1000ULL / (1ULL + uint32_t(millis()-started)));
+        if (final) {
+            const long review = http.header("X-Tracker-Review").toInt();
+            if (review > 0) {
+                reviews_ += (uint32_t)review;
+                TRACK_EVENT("REVIEW", "trace=%s rows=%ld hash=%s", trace_, review, fileHash_);
+            }
+        }
         ackBytes_ = start + n;
         event_log::markUpload(ackBytes_, fileSize);
         ++lastChunks_;
@@ -482,19 +539,36 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
                         (unsigned)ackBytes_, (unsigned)fileSize, (unsigned)lastChunks_);
         return true;
     };
-    const auto result = delivery::transfer(buf.get(), cfg::UPLOAD_CHUNK_BYTES,
+    // A durable server checkpoint also works after a cold start. Always
+    // replay the final chunk to obtain a freshly verified full-file receipt.
+    if (fileSize > cfg::UPLOAD_CHUNK_BYTES) {
+        probing = true;
+        uint8_t probe = '?';
+        if (!post(&probe, 1, 0)) {
+            http.end();
+            return reportFailure(failure, __LINE__);
+        }
+        probing = false;
+    }
+    if (stream && !store_->seekPending(ack)) {
+        http.end();
+        return reportFailure("seek", __LINE__);
+    }
+    offset = ack;
+    ackBytes_ = ack;
+    event_log::markUpload(ack, fileSize);
+    if (ack) TRACK_EVENT("RESUME", "offset=%u hash=%s", (unsigned)ack, fileHash_);
+    const auto result = delivery::transfer(buf.get(), capacity,
                                            fileSize, ack, read, post);
     http.end();
     if (result != delivery::Result::Complete) {
-        if (ack && ack < fileSize) {
-            resumeFile_ = filename;
-            resumeOffset_ = ack;
-        }
         if (result == delivery::Result::ReadError) return reportFailure("read", __LINE__);
         if (result == delivery::Result::InvalidRow) return reportFailure("framing", __LINE__);
         return reportFailure(failure, __LINE__);
     }
-    if (resumeFile_ == filename) { resumeFile_ = ""; resumeOffset_ = 0; }
+    Serial.printf("[VERIFIED] trace=%s hash=%s bytes=%u wire=%u ms=%u net=%u\n",
+                  trace_, fileHash_, (unsigned)fileSize, (unsigned)wireBytes,
+                  (unsigned)(millis()-started), (unsigned)activeNet());
     Serial.printf("[UPLOAD] %s OK http=200 file_bytes=%u chunks=%u verified=1\n",
                   sessionId.c_str(), (unsigned)fileSize, (unsigned)lastChunks_);
     result_ = "verified";
@@ -527,38 +601,35 @@ bool WifiUploader::vbatGateAllows() {
 uint32_t WifiUploader::runOnce() {
     if (!enabled_ || !store_) return 0;
 
-    // v2.3: list the queue first (cheap, ~16 entries) so BOTH the gated and
-    // the ungated path can report the backlog size, and the rotate decision
-    // below needs only one listing. Read-only, so the "no pending -> never
-    // open the radio" optimization is unchanged.
-    //
-    // v3.0-rc2: an EMPTY listing is only trusted when the store lock was not
-    // terminally busy during it. In the 2026-12 incident the recorder's
-    // append() held mutex_ while listPendingUploads() returned {} for a
-    // non-empty queue; the uploader concluded "nothing queued" and later
-    // re-POSTed files the server already held (409 storm). The store-side
-    // retry lock absorbs transient contention; the bounded relist below is
-    // the second line of defense and the terminal lock_busy skip after the
-    // battery gate is the last resort.
-    uint32_t busyMark = store_->lockBusyOps();
-    auto pending = store_->listPendingUploads();
-    for (uint32_t relists = 0;
-         pending.empty() && store_->lockBusyOps() != busyMark
-         && sgate::shouldRelistEmpty(relists, sgate::EMPTY_RELIST_MAX);
-         ++relists) {
-        vTaskDelay(pdMS_TO_TICKS(sgate::RELIST_DELAY_MS));
-        esp_task_wdt_reset();   // pet during the relist pause (WDT window arithmetic)
-        busyMark = store_->lockBusyOps();
-        pending = store_->listPendingUploads();
-    }
-    // Publish queued_ only when the listing is authoritative (predicate
-    // lives in store_gate.h so the native suite pins it): a non-empty result
-    // always means the lock was acquired; an empty result is trusted only if
-    // no terminal busy was recorded during the window. Untrusted -> leave
-    // queued_ at its last known value instead of overwriting it with a guess
-    // (the terminal skip below keeps the cycle honest regardless).
-    if (sgate::listingAuthoritative(pending.empty(), busyMark, store_->lockBusyOps()))
-        queued_ = pending.size();
+    const uint32_t cycleT0 = millis();
+    std::vector<SessionStore::PendingUpload> pending;
+    auto snapshot = [&](bool rotate) {
+        known_ = false;
+        const uint32_t mark = store_->lockBusyOps();
+        for (uint32_t attempt = 0; ; ++attempt) {
+            bool valid = false;
+            if (!rotate || store_->rotateForUpload()) {
+                rotate = false;
+                auto files = store_->listPendingUploads(valid);
+                if (valid) {
+                    pending.swap(files);
+                    queued_ = pending.size();
+                    known_ = true;
+                    return true;
+                }
+            }
+            if (!sgate::shouldRelistEmpty(attempt, sgate::EMPTY_RELIST_MAX)) break;
+            esp_task_wdt_reset();
+            vTaskDelay(pdMS_TO_TICKS(sgate::RELIST_DELAY_MS));
+        }
+        const bool busy = mark != store_->lockBusyOps();
+        result_ = busy ? "lock_busy" : "store_error";
+        lastSkipReason_ = busy ? wgate::SkipLockBusy : wgate::SkipNone;
+        TRACK_EVENT("STORE", "cycle=%u skip=%s pend_unknown", (unsigned)cycle_, result_);
+        Serial.printf("[WIFI] skip=%s pend_unknown\n", result_);
+        return false;
+    };
+    if (!snapshot(false)) return 0;
     size_t pendingBytes = 0;
     for (const auto& p : pending) pendingBytes += p.sizeBytes;
 
@@ -583,33 +654,8 @@ uint32_t WifiUploader::runOnce() {
         return 0;
     }
 
-    // v3.0-rc2: terminal lock-busy. The queue listing was never
-    // authoritative (empty + a terminal busy recorded during the window),
-    // so we must NOT conclude "nothing to do" -- that guess caused the
-    // 409 storm. The negation of the SAME listingAuthoritative() predicate
-    // that guards the queued_ publish above, so the two can never disagree.
-    // Like a battery skip, this does not touch failedCount_/consecutiveFailures_
-    // (contention is not a link failure, so it cannot ramp the retry ladder)
-    // and does not touch uploadedCount_ either.
-    if (!sgate::listingAuthoritative(pending.empty(), busyMark, store_->lockBusyOps())) {
-        result_ = "lock_busy";
-        lastSkipReason_ = wgate::SkipLockBusy;
-        lastSkipMv_     = -1;
-        char msg[96];
-        snprintf(msg, sizeof(msg),
-                 "skip=lock_busy pend_unknown busyOps=%u heap_free=%u",
-                 (unsigned)store_->lockBusyOps(), (unsigned)ESP.getFreeHeap());
-        Serial.printf("[WIFI] %s -- recording continues\n", msg);
-        TRACK_EVENT("WIFI", "cycle=%u %s", (unsigned)cycle_, msg);
-        return 0;
-    }
-
-    // Let a small active file grow during an outage. Rotate after a
-    // successful association below so an old rejection cannot starve it.
     if (pending.empty()) {
-        store_->rotateForUpload();
-        pending = store_->listPendingUploads();
-        queued_ = pending.size();
+        if (!snapshot(true)) return 0;
         pendingBytes = 0;
         for (const auto& p : pending) pendingBytes += p.sizeBytes;
     }
@@ -679,16 +725,26 @@ uint32_t WifiUploader::runOnce() {
         return 0;
     }
 
-    if (store_->sampleCount() > 0 && store_->rotateForUpload()) {
-        auto sealed = store_->listPendingUploads();
-        if (!sealed.empty()) pending.swap(sealed);
-        queued_ = pending.size();
+    if (store_->sampleCount() > 0 && !snapshot(true)) {
+        disconnectWifi();
+        busy_ = false;
+        phase_ = (uint8_t)Phase::Idle;
+        event_log::markWifiInFlight(false);
+        return 0;
     }
     uint32_t ok = 0;
-    size_t   bytesSent  = 0;
+    size_t bytesSent = 0;
     uint32_t totalChunks = 0;
-    const uint32_t cycleT0 = millis();
+    deferredCount_ = 0;
     for (const auto& p : pending) {
+        esp_task_wdt_reset();
+        bool defer = false;
+        for (auto& entry : deferred_) {
+            if (entry.name != p.filename) continue;
+            if (!delivery::due(millis(), entry.until)) defer = true;
+            else entry.name = "";
+        }
+        if (defer) { ++deferredCount_; continue; }
         event_log::markPhase("WIFI_POST");
         phase_ = (uint8_t)Phase::Posting;
         if (uploadOne(p.filename, p.sessionId, p.sizeBytes)) {
@@ -703,6 +759,9 @@ uint32_t WifiUploader::runOnce() {
                 ++ok;
                 TRACK_EVENT("REMOVED", "trace=%s file=%s", trace_, p.filename.c_str());
                 ++uploadedCount_;
+                Serial.printf("[DELIVERED] trace=%s hash=%s bytes=%u cycle=%u net=%u\n",
+                              trace_, fileHash_, (unsigned)p.sizeBytes, (unsigned)cycle_, (unsigned)lastNet_);
+                TRACK_EVENT("PROOF", "trace=%s hash=%s net=%u", trace_, fileHash_, (unsigned)lastNet_);
                 if (queued_) --queued_;
                 Serial.printf("[UPLOAD] %s: removed from device (%s)\n",
                               p.sessionId.c_str(), p.filename.c_str());
@@ -715,10 +774,20 @@ uint32_t WifiUploader::runOnce() {
             }
         } else {
             ++failedCount_;
+            if (lastHttpStatus_ == 409 || lastHttpStatus_ == 422 ||
+                !strcmp(result_, "framing") || !strcmp(result_, "empty")) {
+                auto& entry = deferred_[deferredSlot_++ % 8];
+                entry.name = p.filename;
+                entry.until = millis() + 15*60*1000UL;
+                ++deferredCount_;
+                TRACK_EVENT("DEFER", "file=%s reason=%s http=%d keep=1",
+                            p.filename.c_str(), result_, lastHttpStatus_);
+            }
             // Isolate bad files. Stop on link, authentication and service failures.
             if ((lastHttpStatus_ <= 0 && (!strcmp(result_, "transport") ||
                 !strcmp(result_, "clock") || !strcmp(result_, "memory"))) ||
-                lastHttpStatus_ == 401 || lastHttpStatus_ == 403 ||
+                lastHttpStatus_ == 400 || lastHttpStatus_ == 401 || lastHttpStatus_ == 403 ||
+                lastHttpStatus_ == 404 || lastHttpStatus_ == 408 || lastHttpStatus_ == 413 ||
                 lastHttpStatus_ == 429 || lastHttpStatus_ >= 500 ||
                 !strcmp(result_, "receipt")) {
                 preferRemote_ = activeNet() != ActiveNet::Remote;
@@ -737,12 +806,18 @@ uint32_t WifiUploader::runOnce() {
     busy_ = false;
     phase_ = (uint8_t)Phase::Idle;
     event_log::markWifiInFlight(false);
+    const size_t attempted = pending.size();
+    if (deferredCount_) result_ = "retained";
+    if (snapshot(false) && !queued_ && ok && ok == attempted) {
+        cleanNet_ = lastNet_;
+        cleanCycle_ = cycle_;
+    }
     const uint32_t cycleMs = (uint32_t)(millis() - cycleT0);
     lastCycleMs_ = cycleMs;
     lastCycleBytes_ = bytesSent;
     char done[128];
     snprintf(done, sizeof(done), "cycle_done ok=%u/%u bytes=%u chunks=%u ms=%u",
-             (unsigned)ok, (unsigned)pending.size(), (unsigned)bytesSent,
+             (unsigned)ok, (unsigned)attempted, (unsigned)bytesSent,
              (unsigned)totalChunks, (unsigned)cycleMs);
     TRACK_EVENT("WIFI", "cycle=%u %s", (unsigned)cycle_, done);
     Serial.printf("[UPLOAD] %s heap_free=%u\n", done, (unsigned)ESP.getFreeHeap());

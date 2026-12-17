@@ -134,13 +134,13 @@ public:
 
     // Rotate the active day file (if any) to a unique <day>.<millis>.up.csv
     // pending-upload file. Also rotates any stale non-today <day>.csv files.
-    // Returns the total number of pending-upload files on disk afterwards.
+    // A failed rotation is distinct from a successful rotation with no files.
     // Safe across cores: holds the same mutex as append().
-    uint32_t rotateForUpload();
+    bool rotateForUpload();
 
     // List every pending-upload file currently on disk (the .up.csv files
     // produced by rotateForUpload()).
-    std::vector<PendingUpload> listPendingUploads() const;
+    std::vector<PendingUpload> listPendingUploads(bool& valid) const;
 
     // Delete one pending-upload file by its basename.
     bool removePendingUpload(const String& filename);
@@ -149,6 +149,7 @@ public:
     // without buffering the whole body in heap. Returns nullptr for SdFat
     // (caller should fall back to readPendingUploadToString()).
     Stream* openPendingUploadStream(const String& filename, size_t& outSizeBytes, size_t offset = 0);
+    bool seekPending(size_t offset) { return openedStreamFile_ && openedStreamFile_.seek(offset); }
     void    closeSessionStream();
     bool    readPendingUploadToString(const String& filename, size_t maxBytes, String& out) const;
 
@@ -178,7 +179,7 @@ private:
     // Internal helpers. All called with mutex_ already held.
     bool openDayFile_(const String& dayId);   // creates/reopens <dayId>.csv
     bool rotateActiveToPending_();             // <activeId>.csv -> <activeId>.<ms>.up.csv
-    uint32_t rotateStaleDayFiles_();           // any non-today *.csv -> *.<ms>.up.csv
+    bool rotateStaleDayFiles_();           // any non-today *.csv -> *.<ms>.up.csv
 
     volatile bool recording_ = false;
     String   activeId_;

@@ -1,6 +1,9 @@
 # Copilot Session Branch Management
 
-> **3.0-rc2 · hardware qualification pending** · [Trace a failure](../docs/TRACING.md) — Read the [V3 qualification and handoff](../docs/QUALIFICATION.md) before flashing. Back up sessions and deploy the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
+> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](../docs/CAR_DEPLOY.md). Stay on this branch for rc3. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Deploy the API first. Use the non-destructive car monitor for the field unit.
+
+
+> **3.0-rc3 · hardware qualification pending** · [Trace a failure](../docs/TRACING.md) — Read the [V3 qualification and handoff](../docs/QUALIFICATION.md) before flashing. Back up sessions and deploy the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
 
 
 These instructions apply to every Copilot Chat conversation in this repo.
@@ -34,8 +37,8 @@ Every session must have its own dedicated git branch.
 
 | # | Command | Expected |
 |---|---------|----------|
-| 1 | `pio test -e native` | `231 test cases: 231 succeeded` across 16 suites |
-| 2 | `pio run -e heltec_tracker_v2` *(only if any `src/` file changed)* | `SUCCESS` (RAM ≈ 16.8 %, Flash ≈ 60.4 %) |
+| 1 | `pio test -e native` | `234 test cases: 234 succeeded` across 16 suites |
+| 2 | `pio run -e heltec_tracker_v2` *(only if any `src/` file changed)* | `SUCCESS` (RAM ≈ 16.9 %, Flash ≈ 60.5 %) |
 | 3 | `pio run -e heltec_tracker_v2 -t upload --upload-port COM3` | `Hard resetting via RTS pin...` |
 | 4 | `python scripts\test_device.py --port COM3` | **0 failed** out of 51 records |
 | 5 | `python scripts\test_api_ingest.py` + `python scripts\test_api_recompute.py` *(if `api/` changed)* | both exit 0 |

@@ -1,6 +1,9 @@
 # Follow one failure from the tracker to the API
 
-This guide applies to 3.0-rc2. Keep the original device powered. Capture evidence before restarting, clearing logs, changing networks or requesting another sync.
+> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](CAR_DEPLOY.md). Stay on this branch for rc3. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Deploy the API first. Use the non-destructive car monitor for the field unit.
+
+
+This guide applies to 3.0-rc3. Keep the original device powered. Capture evidence before restarting, clearing logs, changing networks or requesting another sync.
 
 ## In the field
 

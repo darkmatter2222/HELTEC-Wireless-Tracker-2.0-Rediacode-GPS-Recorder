@@ -193,8 +193,43 @@ void emit_fixture() {
     TEST_ASSERT_EQUAL(0, fclose(f));
 }
 
+void durable_cursor() {
+    size_t value = 19;
+    for (auto invalid : {"", "-1", " 1", "2a", "999", "1000", "18446744073709551616000"}) {
+        TEST_ASSERT_FALSE(delivery::cursor(invalid,999,value));
+        TEST_ASSERT_EQUAL(19,value);
+    }
+    TEST_ASSERT_TRUE(delivery::cursor("998",999,value));
+    TEST_ASSERT_EQUAL(998,value);
+    TEST_ASSERT_TRUE(delivery::cursor("0",999,value));
+    TEST_ASSERT_EQUAL(0,value);
+}
+
+void final_receipt() {
+    std::string a(64,'a'), b(64,'b');
+    auto ok = [&](int code, const char* protocol, bool final, const char* receipt) {
+        return delivery::fileReceipt(code,protocol,a.c_str(),a.c_str(),final,b.c_str(),receipt);
+    };
+    TEST_ASSERT_TRUE(ok(200,"file-v1",false,""));
+    TEST_ASSERT_FALSE(ok(200,"file-v1",true,""));
+    TEST_ASSERT_FALSE(ok(200,"file-v1",true,a.c_str()));
+    TEST_ASSERT_FALSE(ok(200,"",true,b.c_str()));
+    TEST_ASSERT_FALSE(ok(503,"file-v1",true,b.c_str()));
+    TEST_ASSERT_TRUE(ok(200,"file-v1",true,b.c_str()));
+}
+
+void lan_capacity() {
+    TEST_ASSERT_EQUAL(8192,delivery::capacity(false,150000,100000));
+    TEST_ASSERT_EQUAL(8192,delivery::capacity(true,98303,100000));
+    TEST_ASSERT_EQUAL(8192,delivery::capacity(true,98304,49151));
+    TEST_ASSERT_EQUAL(16384,delivery::capacity(true,98304,49152));
+}
+
 int main() {
     UNITY_BEGIN();
+    RUN_TEST(durable_cursor);
+    RUN_TEST(final_receipt);
+    RUN_TEST(lan_capacity);
     RUN_TEST(exact_boundary);
     RUN_TEST(all_tail_sizes);
     RUN_TEST(failed_read);

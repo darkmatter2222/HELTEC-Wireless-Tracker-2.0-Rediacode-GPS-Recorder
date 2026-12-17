@@ -1,8 +1,17 @@
-# Tracker V2 · 3.0-rc2 qualification
+# Tracker V2 · 3.0-rc3 qualification
+
+> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](CAR_DEPLOY.md). Stay on this branch for rc3. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Deploy the API first. Use the non-destructive car monitor for the field unit.
+
 
 Read [Trace a failure](TRACING.md) before a field run. The runner keeps private ELF symbols in its ignored output directory. Never upload that directory publicly. Install Node 20+ for the optional viewer trace checks.
 
-Continue on `copilot/session-20261217-1332`. Keep it unmerged until the physical checks below have evidence. Record the commit, board revision, RadiaCode model, build configuration without secrets, test counts and any skipped checks. Host success alone cannot approve a field recorder.
+Continue on `feature/lock-resilient-uploader`. Keep it unmerged until the physical checks below have evidence. Record the commit, board revision, RadiaCode model, build configuration without secrets, test counts and any skipped checks. Host success alone cannot approve a field recorder.
+
+## File protocol
+
+The V2 hashes each sealed CSV and sends newline-aligned chunks with file identity, byte offset and chunk digest. Home LAN can use 16 KiB when heap permits. Other transfers use 8 KiB. A non-mutating probe on larger files retrieves a committed offset, even after a reboot. The server re-reads the entire archive before issuing X-File-Receipt. Both receipts and the file-v1 protocol header are required for final deletion. The index remains day plus timestamp for compatibility. Conflicting measurements stay recoverable as exact input bytes and zero-based conflictRows in the archive. They do not overwrite the map. The storage screen shows the review count since boot. For malformed or rejected files the tracker keeps a bounded eight-entry retry delay table in RAM and continues later files. A successful transfer cannot fix a damaged CSV.
+
+MongoDB stores additional raw GPS data in the configured samples collection name plus `_archive`. Include it in access controls, capacity planning and full database backups. There is no automatic expiry. Explicit session purge includes its archive. A digest is a lookup identifier, not an access control mechanism. Restrict external access through the existing authenticated proxy. Writes across collections are replayable, not one MongoDB transaction. A failed call may leave rows or partial archives until retry. Upload history counts requests, including replays.
 
 ## Run the repeatable checks
 
@@ -13,7 +22,7 @@ python -m pip install -r scripts/requirements-qualify.txt
 python scripts/qualify.py --trials 100000
 ```
 
-This runs 231 native checks across 16 suites, including the production transfer loop with simulated short reads, dropped responses, retries and malformed tails. It simulates 10,000 press sequences. A separate 3,600-row hour of synthetic observations stops on POST 19 and resumes. FastAPI receives the resulting blocks through TestClient with a duplicate delivery and an in-memory MongoDB substitute. Twelve API checks include the existing smoke scripts in isolation. Six serial and download checks include 1,000 injected taps on a simulated target. Finally it builds the Heltec V2 firmware. A missing `src/secrets.h` triggers an isolated build using unreachable test endpoints.
+This runs 234 native checks across 16 suites, including the production transfer loop with simulated short reads, dropped responses, retries and malformed tails. It simulates 10,000 press sequences. A separate 3,600-row hour of synthetic observations stops on POST 19 and resumes. FastAPI receives the resulting blocks through TestClient with a duplicate delivery and an in-memory MongoDB substitute. Twenty-three API checks include the existing smoke scripts in isolation. Eight serial and download checks include 1,000 injected taps on a simulated target. Finally it builds the Heltec V2 firmware. A missing `src/secrets.h` triggers an isolated build using unreachable test endpoints.
 
 Each run writes `qualification/<timestamp>/summary.json`. Capture console output separately for compiler and assertion details. A nonzero exit or missing summary is a failed or incomplete run. `HOST ONLY` leaves hardware unqualified. Never share secrets, raw coordinates or unredacted dumps.
 
@@ -43,7 +52,7 @@ Read `diagnostics.jsonl` alongside serial `WIFISTAT`, `DIAG` and server access l
 | `net`, `reason`, `stage=association` | Identify the profile and last disconnect reason. Check hotspot sleep, band and credentials. A reason can be from a previous disconnect. |
 | `clock`, `transport`, negative `http` | Check time, trust chain, DNS and reachability. A connected SSID alone says nothing about the server. |
 | `ack`, `total`, `http`, `stage` | Progress counts verified file bytes. A 200 with `receipt` points to the wrong API or a missing or mismatched header. 401/403 suggests auth, 409 conflicting data, 422 invalid rows, 429/5xx service trouble. Preserve failed files. |
-| `uploaded`, `failed`, `pending`, `samples` | Compare confirmed removals, failures, queued files and active observations. A reboot loses the RAM resume offset and may replay the file. Check distinct server records, not POST counts. |
+| `uploaded`, `failed`, `pending`, `samples` | Compare confirmed removals, failures, queued files and active observations. A reboot queries the server checkpoint and may replay the final chunk. Check distinct server records, not POST counts. |
 | `pollMax`, `dispatchMax`, `lost`, `sampleDrops`, `diskDrops`, `recovery` | Investigate input gaps above 30 ms or dispatch above 100 ms, any drops or a storage recovery state. These are firmware counters. Synthetic taps bypass the GPIO and cannot measure screen paint latency. |
 
 ## Required field evidence

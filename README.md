@@ -4,10 +4,13 @@
 
 # Heltec Wireless Tracker 2.0 — RadiaCode GPS Field Logger & Personal Radiation Data Platform
 
-> **3.0-rc2 · hardware qualification pending** · [Trace a failure](docs/TRACING.md) — Read the [V3 qualification and handoff](docs/QUALIFICATION.md) before flashing. Back up sessions and deploy the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
+> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](docs/CAR_DEPLOY.md). Stay on this branch for rc3. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Deploy the API first. Use the non-destructive car monitor for the field unit.
 
 
-[![Firmware](https://img.shields.io/badge/firmware-v3.0--rc2-brightgreen?logo=cplusplus&logoColor=white)](src/config.h)
+> **3.0-rc3 · hardware qualification pending** · [Trace a failure](docs/TRACING.md) — Read the [V3 qualification and handoff](docs/QUALIFICATION.md) before flashing. Back up sessions and deploy the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
+
+
+[![Firmware](https://img.shields.io/badge/firmware-v3.0--rc3-brightgreen?logo=cplusplus&logoColor=white)](src/config.h)
 [![Platform](https://img.shields.io/badge/ESP32--S3-blue?logo=espressif&logoColor=white)](https://www.espressif.com/en/products/socs/esp32-s3)
 [![PlatformIO](https://img.shields.io/badge/PlatformIO-build-orange?logo=platformio&logoColor=white)](https://platformio.org/)
 [![RadiaCode](https://img.shields.io/badge/RadiaCode-RC--102%20%7C%20RC--110-purple?logo=bluetooth&logoColor=white)](https://radiacode.com)
@@ -283,11 +286,11 @@ heltec-tracker/
 │   ├── sink_server.py            fixed-rate TCP sink for WDT/chunk repros
 │   ├── test_api_ingest.py        API smoke test: POST /ingest/csv round trip
 │   └── test_api_recompute.py     API smoke test: /admin/recompute-sessions
-├── test/                         Native (host-PC) Unity suites — 231 cases / 16 suites
+├── test/                         Native (host-PC) Unity suites — 234 cases / 16 suites
 │   ├── test_button_native/       blogic:: press + screen/dose logic (11)
 │   ├── test_battery_native/      LiPo voltage-to-percent interpolation (11)
 │   ├── test_csv_schema_native/   12-column schema + MIN_VALID_TS_MS gate (23)
-│   ├── test_delivery_native/     chunk boundaries, resume, receipts, retries (11)
+│   ├── test_delivery_native/     chunk boundaries, resume, receipts, retries (14)
 │   ├── test_disk_gate_native/    dgate:: disk-reserve gate + self-heal (11)
 │   ├── test_dose_persistence_native/  NVS write-gate decision logic (9)
 │   ├── test_gps_epoch_native/    gepoch:: anchor + projection (16)
@@ -635,8 +638,8 @@ change** — never deferred to a later session. A turn is only finished when ste
 
 | # | Command | Expected |
 |---|---------|----------|
-| 1 | `pio test -e native` | `231 test cases: 231 succeeded` across 16 suites |
-| 2 | `pio run -e heltec_tracker_v2` *(only if any `src/` file changed)* | `SUCCESS` — RAM ≈ 16.8 %, Flash ≈ 60.4 % |
+| 1 | `pio test -e native` | `234 test cases: 234 succeeded` across 16 suites |
+| 2 | `pio run -e heltec_tracker_v2` *(only if any `src/` file changed)* | `SUCCESS` — RAM ≈ 16.9 %, Flash ≈ 60.5 % |
 | 3 | `pio run -e heltec_tracker_v2 -t upload --upload-port COM3` | `Hard resetting via RTS pin...` |
 | 4 | `python scripts\test_device.py --port COM3` | **0 failed** out of 51 records |
 | 5 | `python scripts\test_api_ingest.py` + `python scripts\test_api_recompute.py` *(if `api/` changed)* | both exit 0 |
@@ -683,9 +686,9 @@ same commit.
 | `test_button_native` | 11 | `blogic::` debounce/press-length engine, screen + picker modulus, dose unit ladder |
 | `test_gps_epoch_native` | 16 | `gepoch::` anchor → project → re-anchor chain, drift sign, wraparound |
 | `test_session_paths_native` | 13 | `spath::` filename grammar, day/pending disjointness, rotation truth table |
-| `test_delivery_native` | 11 | Chunk boundaries, resume, receipts, retries, input timing, dose checkpoints and API fixture |
+| `test_delivery_native` | 14 | Chunk boundaries, resume, receipts, retries, input timing, dose checkpoints and API fixture |
 | `test_store_gate_native` | 17 | `sgate::` lock-retry ladder + WDT budget, relist loop, listing-authoritative trust table, terminal `lock_busy` chain |
-| **Total** | **231** | |
+| **Total** | **234** | |
 
 The shared logic headers (`src/delivery.h`, `src/dose_gate.h`, `src/wifi_gate.h`, `src/button_logic.h`,
 `src/gps_epoch.h`, `src/session_paths.h`, `src/disk_gate.h`, `src/store_gate.h`) are `#include`d **directly** by their

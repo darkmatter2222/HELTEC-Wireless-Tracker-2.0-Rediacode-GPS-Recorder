@@ -38,6 +38,35 @@ inline bool verified(int status, const char* digest, const char* receipt) {
            strcmp(digest, receipt) == 0;
 }
 
+// Only a whole-file receipt allows removal. A chunk ACK alone never does.
+inline bool fileReceipt(int status, const char* protocol, const char* digest,
+                        const char* receipt, bool final, const char* file,
+                        const char* complete) {
+    return protocol && !strcmp(protocol, "file-v1") && verified(status, digest, receipt)
+        && (!final || verified(status, file, complete));
+}
+
+// A lost final response replays the last chunk. Never allow the cursor
+// to skip directly to EOF, overflow, or silently parse an invalid header.
+inline bool cursor(const char* value, size_t bytes, size_t& result) {
+    size_t n = 0;
+    if (!value || !*value || !bytes) return false;
+    for (; *value; ++value) {
+        if (*value < '0' || *value > '9') return false;
+        const unsigned digit = *value - '0';
+        if (n > (SIZE_MAX - digit) / 10) return false;
+        n = n*10 + digit;
+    }
+    if (n >= bytes) return false;
+    result = n;
+    return true;
+}
+
+inline size_t capacity(bool home, size_t freeHeap, size_t largest) {
+    // Home LAN only. Keep the slow LTE path at its tested watchdog budget.
+    return home && freeHeap >= 98304 && largest >= 49152 ? 16384 : 8192;
+}
+
 inline uint32_t retryDelay(uint32_t base, uint32_t failures, bool powerSkip) {
     if (powerSkip) return 15000;
     if (!failures) return base;

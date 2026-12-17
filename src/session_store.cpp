@@ -544,7 +544,7 @@ bool SessionStore::rotateActiveToPending_() {
 // Rename any non-today <day>.csv files to pending-upload state. Useful at
 // boot after a power-cycle and at every upload cycle to make sure stale
 // daily files don't accumulate. Returns count of files rotated.
-uint32_t SessionStore::rotateStaleDayFiles_() {
+bool SessionStore::rotateStaleDayFiles_() {
     // "today" is computed from current best-known epoch ms. If we haven't
     // acquired UTC yet, todayId is empty and EVERY day file is considered
     // stale, which is the correct behaviour: we'd rather upload pre-reboot
@@ -560,7 +560,7 @@ uint32_t SessionStore::rotateStaleDayFiles_() {
     std::vector<String> toRotate;
     if (backend_ == Backend::SdFat) {
         FsFile dir = gSdFat.open(cfg::SESSIONS_DIR, O_RDONLY);
-        if (!dir || !dir.isDir()) return 0;
+        if (!dir || !dir.isDir()) return false;
         FsFile child;
         while (child.openNext(&dir, O_RDONLY)) {
             if (!child.isDir()) {
@@ -578,7 +578,7 @@ uint32_t SessionStore::rotateStaleDayFiles_() {
         }
     } else if (fs_) {
         File dir = fs_->open(cfg::SESSIONS_DIR);
-        if (!dir || !dir.isDirectory()) return 0;
+        if (!dir || !dir.isDirectory()) return false;
         File f = dir.openNextFile();
         while (f) {
             if (!f.isDirectory()) {
@@ -617,7 +617,7 @@ uint32_t SessionStore::rotateStaleDayFiles_() {
             ++rotated;
         }
     }
-    return rotated;
+    return rotated == toRotate.size();
 }
 
 // =============================================================================
@@ -906,27 +906,23 @@ int SessionStore::sessionCount() const {
 // Public: upload integration
 // =============================================================================
 
-uint32_t SessionStore::rotateForUpload() {
-    if (!hasUsableBackend()) return 0;
+bool SessionStore::rotateForUpload() {
+    if (!hasUsableBackend()) return false;
     // v3.0-rc2 uploader-path op: retry the lock with the sgate ladder so a
     // recorder-held mutex is waited out, not mistaken for "nothing to do".
-    // The nested listPendingUploads() at the end re-enters this same
-    // recursive mutex inside one task -- safe by design.
     Lock lk(mutex_, 250, sgate::LOCK_RETRY_MAX_ATTEMPTS, &lockBusyOps_);
-    if (!lk || recoveryOnly_) return 0;
+    if (!lk || recoveryOnly_) return false;
     event_log::markPhase("ST_ROT_FOR_UP");
     if (recording_ && sampleCount_ > 0) {
-        if (!rotateActiveToPending_()) return 0;
+        if (!rotateActiveToPending_()) return false;
     }
-    rotateStaleDayFiles_();
+    const bool ok = rotateStaleDayFiles_();
     event_log::markPhase("ST_ROT_DONE");
-    return (uint32_t)listPendingUploads().size();
+    return ok;
 }
 
-std::vector<SessionStore::PendingUpload> SessionStore::listPendingUploads() const {
-    // v3.0-rc2: retry the lock. An empty result here is AMBIGUOUS by design
-    // (a busy lock also returns {}); the uploader disambiguates it with the
-    // lockBusyOps_ counter, never by guessing.
+std::vector<SessionStore::PendingUpload> SessionStore::listPendingUploads(bool& valid) const {
+    valid = false;
     Lock lk(mutex_, 250, sgate::LOCK_RETRY_MAX_ATTEMPTS, &lockBusyOps_);
     if (!lk || recoveryOnly_) return {};
     std::vector<PendingUpload> out;
@@ -949,6 +945,7 @@ std::vector<SessionStore::PendingUpload> SessionStore::listPendingUploads() cons
             }
             child.close();
         }
+        valid = true;
         return out;
     }
     if (!fs_) return out;
@@ -968,6 +965,7 @@ std::vector<SessionStore::PendingUpload> SessionStore::listPendingUploads() cons
         }
         f = dir.openNextFile();
     }
+    valid = true;
     return out;
 }
 

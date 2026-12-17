@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'api'/'vega-tracker-ingest'))
 import tracker_ingest_api as api
+import car_check
 
 HEADER=b'timestampMs,uSvPerHour,cps,latitude,longitude,deviceId,speedKph,bearingDeg,altitudeM,hdop,event,accuracyM\r\n'
 ROW=b'1700000000000,0.125000,7.300,34.0000000,-84.0000000,001122334455,12.00,0.0,222.0,1.00,,5.00\n'
@@ -33,6 +34,114 @@ class Ingest(unittest.TestCase):
         self.assertEqual(r.status_code,code,r.text)
         self.assertEqual(r.headers.get('X-Tracker-Receipt'),sha(data) if code==200 else None)
         return r.json()
+
+    def part(self, whole, chunk, offset=0, status=200, probe=False, extra=None):
+        headers = {"X-Session-Id":"2023-11-14", "X-Tracker-Id":"esp32-test",
+                   "X-Firmware":"3.0-rc3", "X-Tracker-Protocol":"file-v1",
+                   "X-File-SHA256":sha(whole), "X-File-Bytes":str(len(whole)),
+                   "X-Tracker-Offset":str(offset), "X-Tracker-SHA256":sha(chunk),
+                   "X-Tracker-Probe":"1" if probe else "0"}
+        headers.update(extra or {})
+        r = self.client.post("/ingest/csv", content=chunk, headers=headers)
+        self.assertEqual(status, r.status_code, r.text)
+        if status != 200 or probe:
+            self.assertNotIn("X-Tracker-Receipt",r.headers)
+            self.assertNotIn("X-File-Receipt",r.headers)
+        else:
+            self.assertEqual(r.headers["X-Tracker-Protocol"],"file-v1")
+            self.assertEqual(r.headers["X-Tracker-Receipt"],sha(chunk))
+            self.assertEqual(r.headers.get("X-File-Receipt"),sha(whole) if offset+len(chunk)==len(whole) else None)
+        return r
+
+    def test_mixed_legacy_conflict(self):
+        self.post(ROW)
+        other = ROW.replace(b"0000000,",b"0000001,",1)
+        self.post(ROW.replace(b"7.300",b"9.300")+other,409)
+        self.assertEqual(api.app.state.samples.count_documents({}),1)
+        self.assertEqual(api.app.state.sessions.find_one()["samples"],1)
+
+    def test_mixed_archive_replay(self):
+        self.post(ROW)
+        whole = ROW.replace(b"7.300",b"9.300")+ROW.replace(b"1700000000000",b"1700000000001")
+        for _ in range(3):
+            r=self.part(whole,whole)
+            self.assertEqual(r.headers["X-Tracker-Review"],"1")
+            self.assertEqual(api.app.state.sessions.find_one()["samples"],2)
+        self.assertEqual(api.app.state.archive.count_documents({}),1)
+        doc=api.app.state.archive.find_one()
+        self.assertEqual(doc["data"],whole)
+        self.assertEqual(doc["conflictRows"],[0])
+        self.assertEqual(api.app.state.samples.find_one({"timestampMs":1700000000000})["cps"],7.3)
+
+    def test_same_ms_gps_event(self):
+        data=ROW+b"1700000000000,,,,,001122334455,,,,,GPS_LOST,\n"
+        r=self.part(data,data)
+        self.assertEqual(r.headers["X-Tracker-Review"],"1")
+        self.assertEqual(api.app.state.archive.find_one()["fileRows"],2)
+
+    def test_resume_and_lost_final_ack(self):
+        a,b=HEADER+ROW,ROW.replace(b"1700000000000",b"1700000001000")
+        def cursor():
+            return int(self.part(a+b,b"?",probe=True).headers["X-Tracker-Next"])
+        self.assertEqual(cursor(),0)
+        self.part(a+b,b,len(a),409)
+        self.part(a+b,a)
+        self.assertEqual(cursor(),len(a))
+        self.part(a+b,b,len(a))
+        self.assertEqual(cursor(),len(a))
+        self.part(a+b,b,len(a))
+        self.assertEqual(api.app.state.archive.count_documents({}),2)
+        self.assertEqual(api.app.state.sessions.find_one()["samples"],2)
+        self.assertEqual(self.part(b+a,b"?",probe=True).headers["X-Tracker-Next"],"0")
+
+    def test_no_ack_corrupt_prefix(self):
+        a,b=HEADER+ROW,ROW.replace(b"1700000000000",b"1700000001000")
+        self.part(a+b,a)
+        api.app.state.archive.update_one({},{"$set":{"data":b"x"+a[1:]}})
+        self.part(a+b,b,len(a),409)
+        self.assertFalse(api.app.state.archive.find_one({"verified":True}))
+
+    def test_archive_failure_and_recovery(self):
+        with patch.object(api.app.state.archive,"update_one",side_effect=RuntimeError("outage")):
+            self.part(ROW,ROW,status=500)
+        self.part(ROW,ROW)
+        self.assertEqual(api.app.state.sessions.find_one()["samples"],1)
+        self.assertTrue(api.app.state.archive.find_one()["verified"])
+
+    def test_history_failure_and_recovery(self):
+        with patch.object(api.app.state.uploads,"insert_one",side_effect=RuntimeError("outage")):
+            self.part(ROW,ROW,status=500)
+        self.part(ROW,ROW)
+        self.assertEqual(api.app.state.archive.count_documents({}),1)
+
+    def test_location_mismatch_is_visible(self):
+        self.post(ROW)
+        api.app.state.samples.update_one({},{"$set":{"loc.coordinates":[-84.000001,34.000001]}})
+        self.post(ROW,409)
+        self.assertEqual(self.part(ROW,ROW).headers["X-Tracker-Review"],"1")
+
+    def test_preflight_no_write(self):
+        self.assertEqual(car_check.preflight(self.client),api._source_id)
+        for collection in (api.app.state.samples,api.app.state.archive,api.app.state.uploads):
+            self.assertEqual(collection.count_documents({}),0)
+
+    def test_independent_proof(self):
+        url="/delivery/"+sha(ROW)
+        self.assertEqual(self.client.get(url).status_code,404)
+        self.part(ROW,ROW)
+        record={"hash":sha(ROW),"bytes":str(len(ROW))}
+        self.assertEqual(car_check.check_delivery(self.client,record),dict(sha256=sha(ROW),bytes=len(ROW),rows=1,review=0))
+        with self.assertRaises(RuntimeError):
+            car_check.check_delivery(self.client,dict(record,bytes="9"))
+        api.app.state.archive.update_one({},{"$set":{"data":b"corrupt"}})
+        self.assertEqual(self.client.get(url).status_code,409)
+
+    def test_file_envelope(self):
+        self.assertEqual(self.client.get("/health").json()["delivery"],"file-v1")
+        for field in ["X-Tracker-Protocol","X-File-Bytes","X-Tracker-Offset","X-File-SHA256","X-Tracker-SHA256"]:
+            self.part(ROW,ROW,status=400,extra={field:"invalid"})
+        self.part(ROW,ROW[:-1],status=422)
+        self.part(HEADER,HEADER)
 
     def traced(self, rid, data=ROW):
         return self.client.post('/ingest/csv',content=data,headers={
@@ -119,10 +228,16 @@ class Ingest(unittest.TestCase):
         parts = Path(os.environ['TRACKER_FIXTURE']).read_bytes().split(bytes([0]))
         self.assertEqual(parts.pop(), b'')
         self.assertGreater(len(parts), 19)
+        whole=b"".join(parts)
+        offset=0
         for i, chunk in enumerate(parts):
-            self.post(chunk)
+            self.part(whole,chunk,offset)
             if i == 18:
-                self.assertEqual(self.post(chunk)['inserted'], 0)
+                self.assertEqual(self.part(whole,chunk,offset).json()["inserted"], 0)
+                self.assertEqual(int(self.part(whole,b"?",probe=True).headers["X-Tracker-Next"]),
+                                 offset+len(chunk))
+            offset+=len(chunk)
+        self.assertEqual(api.app.state.archive.find_one({"verified":True})["fileRows"],3600)
         samples=list(api.app.state.samples.find().sort("timestampMs", 1))
         self.assertEqual([s['timestampMs'] for s in samples],
                          [1700000000000 + 1000*i for i in range(3600)])

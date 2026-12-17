@@ -493,7 +493,7 @@ static void handleSerialCommand(const String& line) {
         return;
     }
     if (upper == "DIAG") {
-        Serial.printf("[DIAG] fw=%s uptime=%u screen=%u input=%d events=%u lost=%u pollMax=%u dispatchMax=%u sampleDrops=%u diskDrops=%u recovery=%d stage=%s ack=%u total=%u http=%d uploaded=%u failed=%u storage=%d enabled=%d pending=%u samples=%u net=%u reason=%u gate=%d mv=%d heap=%u boot=%08x elf=%s journal=%d logLost=%u clipped=%u\n",
+        Serial.printf("[DIAG] fw=%s uptime=%u screen=%u input=%d events=%u lost=%u pollMax=%u dispatchMax=%u sampleDrops=%u diskDrops=%u recovery=%d stage=%s ack=%u total=%u http=%d uploaded=%u failed=%u storage=%d enabled=%d pending=%u samples=%u net=%u reason=%u gate=%d mv=%d heap=%u boot=%08x elf=%s journal=%d logLost=%u clipped=%u known=%d clean=%u cleanNet=%u review=%u retained=%u rate=%u fix=%d ble=%d recorded=%u minHeap=%u largest=%u\n",
                       cfg::FW_VERSION, (unsigned)millis(), (unsigned)gUi.screen(), (int)inputWorker,
                       (unsigned)dispatched, (unsigned)missedButtons.load(),
                       (unsigned)worstPollMs.load(), (unsigned)maxDispatchMs,
@@ -506,7 +506,11 @@ static void handleSerialCommand(const String& line) {
                       (unsigned)gWifi.disconnectReason(), (int)gWifi.vbatGateOpen(),
                       (int)(trackerLastVbat() * 1000), (unsigned)ESP.getFreeHeap(),
                       (unsigned)event_log::bootId(), event_log::buildId(), event_log::ready(), (unsigned)event_log::lost(),
-                      (unsigned)event_log::truncated());
+                      (unsigned)event_log::truncated(), (int)gWifi.known(), (unsigned)gWifi.cleanCycle(),
+                      (unsigned)gWifi.cleanNet(), (unsigned)gWifi.reviews(), (unsigned)gWifi.deferredCount(),
+                      (unsigned)gWifi.rate(), (int)gGps.hasFix(), (int)currentPeer.state,
+                      (unsigned)gStore.lifetimeSamples(), (unsigned)ESP.getMinFreeHeap(),
+                      (unsigned)ESP.getMaxAllocHeap());
         return;
     }
     if (upper == "UITAP") {

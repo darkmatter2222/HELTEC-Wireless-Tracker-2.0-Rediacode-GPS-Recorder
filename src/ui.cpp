@@ -507,9 +507,12 @@ void Ui::renderStorage() {
     // "Files on disk: N" label which was confusing to users.
     const int rawPending = wifi_ ? (int)wifi_->queued() : 0;
     const int pending    = rawPending < 0 ? 0 : rawPending;
-    snprintf(buf, sizeof(buf), "Pending: %d", pending);
+    const bool known = wifi_ && wifi_->known();
+    if (!known) snprintf(buf, sizeof(buf), "Pending: checking");
+    else if (wifi_->reviews()) snprintf(buf, sizeof(buf), "Pending:%d Review:%u", pending, (unsigned)wifi_->reviews());
+    else snprintf(buf, sizeof(buf), "Pending: %d", pending);
     field(35, 4, 56, 156, 8, buf,
-          pending > 0 ? COL_AMBER : COL_GREEN,
+          !known || pending > 0 || wifi_->reviews() ? COL_AMBER : COL_GREEN,
           COL_BG, 1);
 
     // v0.4.7: granular Wi-Fi state. The previous "busy = uploading..." lied
@@ -528,9 +531,10 @@ void Ui::renderStorage() {
             wifiCol = COL_AMBER;
             break;
         case WifiUploader::Phase::Posting:
-            snprintf(wifiBuf, sizeof(wifiBuf), "%s %u/%u B",
+            snprintf(wifiBuf, sizeof(wifiBuf), "%s %u%% %u KiB/s",
                      wifi_->activeNet() == WifiUploader::ActiveNet::Remote ? "Phone" : "Home",
-                     (unsigned)wifi_->ackBytes(), (unsigned)wifi_->fileBytes());
+                     (unsigned)(100ULL * wifi_->ackBytes() / (wifi_->fileBytes() ? wifi_->fileBytes() : 1)),
+                     (unsigned)(wifi_->rate()/1024));
             wifiCol = COL_GREEN;
             break;
         case WifiUploader::Phase::Disconnecting:
@@ -548,7 +552,14 @@ void Ui::renderStorage() {
                 wifiCol = COL_AMBER;
                 break;
             }
-            // Idle / Backoff -> show countdown.
+            if (!known || wifi_->deferredCount() || ph == WifiUploader::Phase::Backoff) {
+                if (!known) snprintf(wifiBuf, sizeof(wifiBuf), "Store: %s", wifi_->result());
+                else if (wifi_->deferredCount()) snprintf(wifiBuf, sizeof(wifiBuf), "Kept %u: retry later", (unsigned)wifi_->deferredCount());
+                else snprintf(wifiBuf, sizeof(wifiBuf), "Retry %s %d", wifi_->result(), wifi_->lastHttpStatus());
+                wifiCol = COL_AMBER;
+                break;
+            }
+            // Idle -> show countdown.
             const uint32_t next = wifi_->nextAttemptMs();
             const uint32_t now  = millis();
             const bool inBackoff = (ph == WifiUploader::Phase::Backoff);
