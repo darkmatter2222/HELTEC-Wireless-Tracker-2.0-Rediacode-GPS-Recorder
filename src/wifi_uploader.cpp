@@ -130,8 +130,8 @@ void WifiUploader::begin(SessionStore* store) {
     }
 
     Serial.printf("[WIFI] uploader armed; home='%s' remote='%s' interval=%us trackerId=%s\n",
-                  hasHome ? secrets::WIFI_SSID   : "(disabled)",
-                  hasRemote ? secrets::WIFI_SSID2 : "(disabled)",
+                  hasHome ? "enabled" : "disabled",
+                  hasRemote ? "enabled" : "disabled",
                   (unsigned)(secrets::UPLOAD_INTERVAL_MS / 1000),
                   chipIdString().c_str());
     // v2.3: state the two numbers that decide whether an upload can happen at
@@ -174,12 +174,15 @@ void WifiUploader::taskLoop() {
         esp_task_wdt_reset();
         const uint32_t okBefore = uploadedCount_;
         const uint32_t failBefore = failedCount_;
+        ++cycle_;
+        request_ = 0;
+        event_log::markRequest(cycle_, 0);
         runOnce();
         if (failedCount_ > failBefore && uploadedCount_ == okBefore) {
             ++consecutiveFailures_;
             // A service outage must not reboot the recorder or lose RAM queues.
             if (consecutiveFailures_ == cfg::WIFI_FAIL_REBOOT_THRESHOLD)
-                event_log::appendEvent("WIFI", "service unavailable, continuing recording");
+                TRACK_EVENT("WIFI", "cycle=%u %s", (unsigned)cycle_, "service unavailable, continuing recording");
         } else if (uploadedCount_ > okBefore) {
             consecutiveFailures_ = 0;
         }
@@ -190,6 +193,9 @@ void WifiUploader::taskLoop() {
         nextAttempt_ = millis() + sleepMs;
         phase_ = (uint8_t)(mult > 1 ? Phase::Backoff : Phase::Idle);
         if (mult > 1) {
+            TRACK_EVENT("RETRY", "cycle=%u failures=%u delayMs=%u remoteFirst=%d",
+                        (unsigned)cycle_, (unsigned)consecutiveFailures_, (unsigned)sleepMs,
+                        (int)preferRemote_);
             Serial.printf("[WIFI] backoff: %u consecutive failures, next attempt in %us\n",
                           (unsigned)consecutiveFailures_, (unsigned)(sleepMs / 1000));
         }
@@ -213,7 +219,7 @@ void WifiUploader::taskLoop() {
 // and the driver status code so the caller can log why it failed.
 bool WifiUploader::tryConnect(const char* ssid, const char* pass,
                               uint32_t* elapsedMs, int* statusCode) {
-    Serial.printf("[WIFI] trying '%s' (budget %ums)...\n", ssid,
+    Serial.printf("[WIFI] trying profile (budget %ums)...\n",
                   (unsigned)secrets::WIFI_CONNECT_TIMEOUT_MS);
     const uint32_t start    = millis();
     lastReason = 0;
@@ -240,8 +246,8 @@ bool WifiUploader::tryConnect(const char* ssid, const char* pass,
     // supplicant never got past scan/assoc (AP absent or too weak), whereas
     // `4(CONNECT_FAILED)` is a wrong password / refused association. Those two
     // looked identical before and cost a full debug cycle to separate.
-    Serial.printf("[WIFI] '%s' timeout status=%d(%s) after %ums\n",
-                  ssid, st, wgate::statusName(st), (unsigned)took);
+    Serial.printf("[WIFI] timeout status=%d(%s) after %ums\n",
+                  st, wgate::statusName(st), (unsigned)took);
     // Between SSIDs: stop the current association attempt without cycling
     // the radio stack (that's what triggers INT_WDT on the second attempt).
     WiFi.disconnect(false, false);
@@ -291,9 +297,15 @@ bool WifiUploader::connectWifi() {
     for (int i = 0; i < 2; ++i) {
         const bool remote = (i == 0) == preferRemote_;
         if (remote ? !hasRemote : !hasHome) continue;
+        Serial.printf("[WIFI] cycle=%u profile=%s\n", (unsigned)cycle_, remote ? "remote" : "home");
         if (!tryConnect(remote ? secrets::WIFI_SSID2 : secrets::WIFI_SSID,
                         remote ? secrets::WIFI_PASSWORD2 : secrets::WIFI_PASSWORD,
-                        &elapsed, &status)) continue;
+                        &elapsed, &status)) {
+            TRACK_EVENT("ASSOC", "cycle=%u profile=%s status=%d reason=%u ms=%u",
+                        (unsigned)cycle_, remote ? "remote" : "home", status,
+                        (unsigned)disconnectReason(), (unsigned)elapsed);
+            continue;
+        }
         activeIngestUrl_ = remote ? secrets::INGEST_URL2 : secrets::INGEST_URL;
         activeNet_ = (uint8_t)(remote ? ActiveNet::Remote : ActiveNet::Home);
         if (remote && secrets::INGEST_USER && secrets::INGEST_USER[0]) {
@@ -304,7 +316,7 @@ bool WifiUploader::connectWifi() {
         char link[80];
         snprintf(link, sizeof(link), "connected net=%s ms=%u rssi=%d channel=%d",
                  remote ? "remote" : "home", (unsigned)elapsed, WiFi.RSSI(), WiFi.channel());
-        event_log::appendEvent("WIFI", link);
+        TRACK_EVENT("WIFI", "cycle=%u %s", (unsigned)cycle_, link);
         Serial.printf("[WIFI] %s ok in %ums net=%s auth=%d\n",
                       remote ? "remote" : "home", (unsigned)elapsed,
                       remote ? "remote" : "home", activeIngestUser_ != nullptr);
@@ -331,15 +343,16 @@ void WifiUploader::disconnectWifi() {
 }
 
 
-bool WifiUploader::reportFailure(const char* reason) {
+bool WifiUploader::reportFailure(const char* reason, int source) {
     result_ = reason;
-    char msg[120];
+    char msg[176];
     snprintf(msg, sizeof(msg), "fail=%s net=%s ack=%u/%u chunks=%u http=%d link=%d reason=%u heap=%u",
              reason, activeNet() == ActiveNet::Remote ? "remote" : "home",
              (unsigned)ackBytes_, (unsigned)fileBytes_, (unsigned)lastChunks_,
              lastHttpStatus_, (int)WiFi.status(), (unsigned)disconnectReason(), (unsigned)ESP.getFreeHeap());
     Serial.printf("[UPLOAD] %s\n", msg);
-    event_log::appendEvent("UPLOAD", msg);
+    TRACK_EVENT("UPLOAD", "cycle=%u trace=%s origin=wifi_uploader.cpp:%d %s",
+                (unsigned)cycle_, trace_, source, msg);
     return false;
 }
 
@@ -349,7 +362,13 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
     fileBytes_ = expectedBytes;
     ackBytes_ = 0;
     result_ = "opening";
-    if (!expectedBytes || !sessionId.length()) return reportFailure("empty");
+    strcpy(trace_, "none");
+    event_log::markRequest(cycle_, 0);
+    event_log::markUpload(0, expectedBytes);
+    TRACK_EVENT("FILE", "cycle=%u file=%s bytes=%u resume=%u", (unsigned)cycle_,
+                filename.c_str(), (unsigned)expectedBytes,
+                (unsigned)(resumeFile_ == filename ? resumeOffset_ : 0));
+    if (!expectedBytes || !sessionId.length()) return reportFailure("empty", __LINE__);
     const bool resume = resumeFile_ == filename && resumeOffset_ < expectedBytes;
     size_t ack = resume ? resumeOffset_ : 0;
     ackBytes_ = ack;
@@ -363,12 +382,12 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
     if (!stream) {
         if (store_->backend() != SessionStore::Backend::SdFat ||
             !store_->readPendingUploadToString(filename, 1024 * 1024, fallback))
-            return reportFailure("open");
+            return reportFailure("open", __LINE__);
         fileSize = fallback.length();
     }
-    if (fileSize != expectedBytes) return reportFailure("length");
+    if (fileSize != expectedBytes) return reportFailure("length", __LINE__);
     std::unique_ptr<uint8_t[]> buf(new(std::nothrow) uint8_t[cfg::UPLOAD_CHUNK_BYTES]);
-    if (!buf) return reportFailure("memory");
+    if (!buf) return reportFailure("memory", __LINE__);
 
     // Transports outlive HTTPClient even on early exits and keep-alive.
     WiFiClient plain;
@@ -381,15 +400,15 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
             configTzTime(cfg::LOCAL_TZ, "pool.ntp.org", "time.cloudflare.com");
             for (int i = 0; i < 80 && time(nullptr) < 1700000000; ++i)
                 vTaskDelay(pdMS_TO_TICKS(100));
-            if (time(nullptr) < 1700000000) return reportFailure("clock");
+            if (time(nullptr) < 1700000000) return reportFailure("clock", __LINE__);
         }
         secure.setCACert(TRACKER_TRUST_ROOTS);
         secure.setHandshakeTimeout(12);
     } else if (activeNet() == ActiveNet::Remote || activeIngestUser_) {
-        return reportFailure("https_required");
+        return reportFailure("https_required", __LINE__);
     }
     WiFiClient& client = tls ? static_cast<WiFiClient&>(secure) : plain;
-    if (!http.begin(client, activeIngestUrl_)) return reportFailure("url");
+    if (!http.begin(client, activeIngestUrl_)) return reportFailure("url", __LINE__);
     http.setConnectTimeout(10000);
     http.setTimeout(15000);
     if (activeIngestUser_) http.setAuthorization(activeIngestUser_, activeIngestPass_);
@@ -413,6 +432,12 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
         }
         for (size_t i = 0; i < sizeof(hash); ++i)
             snprintf(digest + 2*i, 3, "%02x", hash[i]);
+        ++request_;
+        snprintf(trace_, sizeof(trace_), "%08x-%08x-%08x", (unsigned)event_log::bootId(),
+                 (unsigned)cycle_, (unsigned)request_);
+        event_log::markRequest(cycle_, request_);
+        http.addHeader("X-Request-ID", trace_);
+        http.addHeader("X-Tracker-Offset", String((unsigned)start));
         http.addHeader("Content-Type", "text/csv");
         http.addHeader("X-Session-Id", sessionId);
         http.addHeader("X-Tracker-Id", chipIdString());
@@ -420,6 +445,8 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
         http.addHeader("X-Tracker-SHA256", digest);
         result_ = "posting";
         const uint32_t t0 = millis();
+        Serial.printf("[POST] trace=%s offset=%u size=%u hash=%.12s at=wifi_uploader.cpp:%d\n",
+                      trace_, (unsigned)start, (unsigned)n, digest, __LINE__ + 1);
         const int code = http.POST(data, n);
         lastHttpStatus_ = code;
         const String receipt = http.header("X-Tracker-Receipt");
@@ -432,16 +459,22 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
         }
         esp_task_wdt_reset();
         const bool ok = delivery::verified(code, digest, receipt.c_str());
-        Serial.printf("[UPLOAD] net=%s offset=%u size=%u http=%d verified=%d ms=%u rssi=%d\n",
-                      tls ? "tls" : "lan", (unsigned)start, (unsigned)n, code,
+        Serial.printf("[UPLOAD] trace=%s net=%s offset=%u size=%u http=%d verified=%d ms=%u rssi=%d\n",
+                      trace_, tls ? "tls" : "lan", (unsigned)start, (unsigned)n, code,
                       (int)ok, (unsigned)(millis() - t0), WiFi.RSSI());
         if (!ok) {
+            TRACK_EVENT("POST_FAIL", "trace=%s offset=%u size=%u hash=%.12s http=%d receipt=%s ms=%u rssi=%d",
+                        trace_, (unsigned)start, (unsigned)n, digest, code,
+                        receipt.length() ? "mismatch" : "absent", (unsigned)(millis()-t0), WiFi.RSSI());
             failure = code <= 0 ? "transport" : code == 200 ? "receipt" : "http";
             return false;
         }
         ackBytes_ = start + n;
         event_log::markUpload(ackBytes_, fileSize);
         ++lastChunks_;
+        if (ackBytes_ == fileSize || lastChunks_ % 32 == 0)
+            TRACK_EVENT("ACK", "trace=%s ack=%u/%u chunks=%u", trace_,
+                        (unsigned)ackBytes_, (unsigned)fileSize, (unsigned)lastChunks_);
         return true;
     };
     const auto result = delivery::transfer(buf.get(), cfg::UPLOAD_CHUNK_BYTES,
@@ -452,9 +485,9 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
             resumeFile_ = filename;
             resumeOffset_ = ack;
         }
-        if (result == delivery::Result::ReadError) return reportFailure("read");
-        if (result == delivery::Result::InvalidRow) return reportFailure("framing");
-        return reportFailure(failure);
+        if (result == delivery::Result::ReadError) return reportFailure("read", __LINE__);
+        if (result == delivery::Result::InvalidRow) return reportFailure("framing", __LINE__);
+        return reportFailure(failure, __LINE__);
     }
     if (resumeFile_ == filename) { resumeFile_ = ""; resumeOffset_ = 0; }
     Serial.printf("[UPLOAD] %s OK http=200 file_bytes=%u chunks=%u verified=1\n",
@@ -508,14 +541,14 @@ uint32_t WifiUploader::runOnce() {
         ++skippedCount_;
         lastSkipReason_ = wgate::SkipBattery;
         lastSkipMv_     = (int)(trackerLastVbat() * 1000.0f + 0.5f);
-        char msg[120];
+        char msg[176];
         snprintf(msg, sizeof(msg),
                  "skip vbat=%.2fV<%.2fV gate=closed floor=%.2fV chg=%u pend=%u bytes=%u",
                  (double)trackerLastVbat(), (double)cfg::VBAT_MIN_FOR_WIFI,
                  (double)cfg::VBAT_GATE_FLOOR,
                  (unsigned)charging_, (unsigned)pending.size(), (unsigned)pendingBytes);
         Serial.printf("[WIFI] %s -- recording continues\n", msg);
-        event_log::appendEvent("WIFI", msg);
+        TRACK_EVENT("WIFI", "cycle=%u %s", (unsigned)cycle_, msg);
         return 0;
     }
 
@@ -567,7 +600,7 @@ uint32_t WifiUploader::runOnce() {
         char startMsg[48];
         snprintf(startMsg, sizeof(startMsg), "cycle_start files=%u bytes=%u",
                  (unsigned)pending.size(), (unsigned)pendingBytes);
-        event_log::appendEvent("WIFI", startMsg);
+        TRACK_EVENT("WIFI", "cycle=%u %s", (unsigned)cycle_, startMsg);
     }
 
     lastHttpStatus_ = 0;
@@ -587,7 +620,7 @@ uint32_t WifiUploader::runOnce() {
         snprintf(failMsg, sizeof(failMsg), "connect_fail attempts=%u last_status=%d(%s) reason=%u",
                  (unsigned)(connectAttempts_ - before), lastConnectStatus_,
                  wgate::statusName(lastConnectStatus_), (unsigned)disconnectReason());
-        event_log::appendEvent("WIFI", failMsg);
+        TRACK_EVENT("WIFI", "cycle=%u %s", (unsigned)cycle_, failMsg);
         Serial.printf("[WIFI] no network; %u attempt(s) this cycle last_status=%d(%s)\n",
                       (unsigned)(connectAttempts_ - before), lastConnectStatus_,
                       wgate::statusName(lastConnectStatus_));
@@ -616,11 +649,14 @@ uint32_t WifiUploader::runOnce() {
             // point of the rotate-then-delete model.
             if (store_->removePendingUpload(p.filename)) {
                 ++ok;
+                TRACK_EVENT("REMOVED", "trace=%s file=%s", trace_, p.filename.c_str());
                 ++uploadedCount_;
                 if (queued_) --queued_;
                 Serial.printf("[UPLOAD] %s: removed from device (%s)\n",
                               p.sessionId.c_str(), p.filename.c_str());
             } else {
+                result_ = "remove_failed";
+                TRACK_EVENT("REMOVE_FAIL", "trace=%s file=%s", trace_, p.filename.c_str());
                 Serial.printf("[UPLOAD] %s: server OK but local remove failed (%s)\n",
                               p.sessionId.c_str(), p.filename.c_str());
                 ++failedCount_;
@@ -652,11 +688,11 @@ uint32_t WifiUploader::runOnce() {
     const uint32_t cycleMs = (uint32_t)(millis() - cycleT0);
     lastCycleMs_ = cycleMs;
     lastCycleBytes_ = bytesSent;
-    char done[64];
+    char done[128];
     snprintf(done, sizeof(done), "cycle_done ok=%u/%u bytes=%u chunks=%u ms=%u",
              (unsigned)ok, (unsigned)pending.size(), (unsigned)bytesSent,
              (unsigned)totalChunks, (unsigned)cycleMs);
-    event_log::appendEvent("WIFI", done);
+    TRACK_EVENT("WIFI", "cycle=%u %s", (unsigned)cycle_, done);
     Serial.printf("[UPLOAD] %s heap_free=%u\n", done, (unsigned)ESP.getFreeHeap());
     return ok;
 }

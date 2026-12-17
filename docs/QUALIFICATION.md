@@ -1,4 +1,6 @@
-# Tracker V2 · 3.0-rc1 qualification
+# Tracker V2 · 3.0-rc2 qualification
+
+Read [Trace a failure](TRACING.md) before a field run. The runner keeps private ELF symbols in its ignored output directory. Never upload that directory publicly. Install Node 20+ for the optional viewer trace checks.
 
 Continue on `copilot/session-20261217-1332`. Keep it unmerged until the physical checks below have evidence. Record the commit, board revision, RadiaCode model, build configuration without secrets, test counts and any skipped checks. Host success alone cannot approve a field recorder.
 
@@ -11,7 +13,7 @@ python -m pip install -r scripts/requirements-qualify.txt
 python scripts/qualify.py --trials 100000
 ```
 
-This runs 214 native checks across 15 suites, including the production transfer loop with simulated short reads, dropped responses, retries and malformed tails. It simulates 10,000 press sequences. A separate 3,600-row hour of synthetic observations stops on POST 19 and resumes. FastAPI receives the resulting blocks through TestClient with a duplicate delivery and an in-memory MongoDB substitute. Eight API checks include the existing smoke scripts in isolation. Five serial and download checks include 1,000 injected taps on a simulated target. Finally it builds the Heltec V2 firmware. A missing `src/secrets.h` triggers an isolated build using unreachable test endpoints.
+This runs 214 native checks across 15 suites, including the production transfer loop with simulated short reads, dropped responses, retries and malformed tails. It simulates 10,000 press sequences. A separate 3,600-row hour of synthetic observations stops on POST 19 and resumes. FastAPI receives the resulting blocks through TestClient with a duplicate delivery and an in-memory MongoDB substitute. Twelve API checks include the existing smoke scripts in isolation. Six serial and download checks include 1,000 injected taps on a simulated target. Finally it builds the Heltec V2 firmware. A missing `src/secrets.h` triggers an isolated build using unreachable test endpoints.
 
 Each run writes `qualification/<timestamp>/summary.json`. Capture console output separately for compiler and assertion details. A nonzero exit or missing summary is a failed or incomplete run. `HOST ONLY` leaves hardware unqualified. Never share secrets, raw coordinates or unredacted dumps.
 
@@ -33,7 +35,7 @@ The optional `--legacy-device-suite` runs the older connected script after the a
 
 ## Interpret a stopped transfer
 
-Read `diagnostics.jsonl` alongside serial `WIFISTAT`, `DIAG` and server access logs. Preserve the timeline before rebooting. The runner records parsed snapshots, not a complete serial transcript.
+Read `diagnostics.jsonl` alongside serial `WIFISTAT`, `DIAG` and server access logs. Preserve the timeline before rebooting. The runner saves snapshots, selected trace lines and a final journal dump. Keep a separate serial capture for a full transcript.
 
 | Evidence | Interpretation and next check |
 |---|---|

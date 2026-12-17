@@ -1,3 +1,4 @@
+#include "event_log.h"
 #include "radiacode.h"
 #include "config.h"
 #include "delivery.h"
@@ -125,6 +126,8 @@ static std::atomic<bool> packetLost{false};
 // ----------------- helpers ----------------------------------------------------
 static void setState(RadiaCode::State s) {
     if (g.state == s) return;
+    if (s == RadiaCode::State::Ready || g.state == RadiaCode::State::Ready)
+        TRACK_EVENT("BLE", "from=%d to=%d durationMs=%u", (int)g.state, (int)s, (unsigned)(millis()-g.stateSince));
     g.stateSince = millis();
     g.state = s;
     if (g.onState) g.onState(s, g.peerAddr);
@@ -829,6 +832,7 @@ void RadiaCode::loop() {
     if (packetLost.exchange(false) ||
         (g.awaitingResponse && delivery::due(now, g.activeDeadlineMs)) ||
         (g.state == State::Initializing && now - g.stateSince >= 50000)) {
+        TRACK_EVENT("BLE", "recovery cmd=%04x state=%u", (unsigned)g.activeCmd, (unsigned)g.state);
         log_w("BLE recovery cmd=%04x state=%u", g.activeCmd, (unsigned)g.state);
         g.awaitingResponse = false;
         g.expectedLen = -1;
@@ -959,6 +963,7 @@ void RadiaCode::loop() {
     // this watchdog catches that case.
     if (g.state == State::Ready &&
         (now - (g.lastReadingMs ? g.lastReadingMs : g.stateSince)) > cfg::RADIACODE_LINK_STALL_MS) {
+        TRACK_EVENT("BLE", "link_stall disconnect=1");
         log_w("link stall: no reading for %ums in Ready -- forcing disconnect",
               (unsigned)(now - g.lastReadingMs));
         if (g.client && g.client->isConnected()) g.client->disconnect();

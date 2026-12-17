@@ -48,6 +48,13 @@ import csv
 import glob
 import io
 import logging
+import re
+import traceback
+from contextvars import ContextVar
+from pathlib import Path
+from fastapi.exception_handlers import http_exception_handler
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.datastructures import Headers, MutableHeaders
 import math as _math
 import hashlib
 import hmac
@@ -70,8 +77,84 @@ from pymongo import MongoClient
 from pymongo.errors import BulkWriteError, PyMongoError
 
 logging.basicConfig(level=logging.INFO,
-                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+                    format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("tracker-ingest")
+log.setLevel(logging.INFO)
+_request_id = ContextVar("request_id", default="-")
+_source_id = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
+
+
+class _SourceFilter(logging.Filter):
+    def filter(self, record):
+        # Keep each event on a single line even for user-defined display names.
+        msg = record.getMessage().replace("\r", " ").replace("\n", " ")
+        record.msg = (f"trace={_request_id.get()} build={_source_id} "
+                      f"at={record.filename}:{record.lineno}:{record.funcName} {msg}")
+        record.args = ()
+        return True
+
+
+log.addFilter(_SourceFilter())
+
+
+def _failure(exc):
+    # Frame names and line numbers only. Local variables, source text and
+    # exception messages can contain payloads, Mongo connection strings or auth.
+    frames = traceback.extract_tb(exc.__traceback__)
+    own = [f for f in frames if f.filename == __file__]
+    selected = own[-5:] or frames[-1:]
+    return type(exc).__name__ + " " + ">".join(
+        f"{Path(f.filename).name}:{f.lineno}:{f.name}" for f in selected)
+
+
+class TraceRequests:
+    """ASGI envelope covers validation failures and streamed responses too."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        headers = Headers(scope=scope)
+        rid = headers.get("x-request-id", "")
+        if not re.fullmatch(r"[a-fA-F0-9-]{16,64}", rid):
+            rid = uuid.uuid4().hex
+        token = _request_id.set(rid)
+        start = time.monotonic()
+        status, sent, complete, started = 500, 0, False, False
+
+        async def traced_send(message):
+            nonlocal status, sent, complete, started
+            if message["type"] == "http.response.start":
+                started = True
+                status = message["status"]
+                MutableHeaders(scope=message)["X-Request-ID"] = rid
+            await send(message)
+            if message["type"] == "http.response.body":
+                sent += len(message.get("body", b""))
+                complete = not message.get("more_body", False)
+
+        try:
+            await self.app(scope, receive, traced_send)
+        except Exception as exc:
+            log.error("request_failed cause=%s", _failure(exc))
+            if started:
+                raise
+            await JSONResponse({"detail":"internal error, see X-Request-ID"}, status_code=500)(
+                scope, receive, traced_send)
+        finally:
+            try:
+                endpoint = scope.get("endpoint")
+                code = getattr(endpoint, "__code__", None)
+                log.log(logging.ERROR if status >= 500 or not complete else
+                        logging.WARNING if status >= 400 else logging.INFO,
+                        "response method=%s route=%s handler=%s:%d status=%d bytes=%d complete=%d ms=%.1f",
+                        scope["method"], getattr(scope.get("route"), "path", "-"),
+                        getattr(endpoint, "__name__", "-"), getattr(code, "co_firstlineno", 0),
+                        status, sent, complete, (time.monotonic()-start)*1000)
+            finally:
+                _request_id.reset(token)
+
 
 MONGO_URI         = os.getenv("MONGO_URI", "mongodb://mongo:27017")
 
@@ -139,7 +222,7 @@ async def lifespan(app: FastAPI):
                 raise RuntimeError(
                     f"MongoDB not ready after 60 s — giving up: {exc}"
                 ) from exc
-            log.warning("mongo not ready yet (%s), retrying in 2 s...", exc)
+            log.warning("mongo not ready yet (%s), retrying in 2 s...", _failure(exc))
             time.sleep(2)
     db = client[MONGO_DB]
     samples = db[SAMPLES_COLL]
@@ -190,8 +273,18 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=False,
     allow_methods=["*"], allow_headers=["*"],
-    expose_headers=["Content-Disposition"],
+    expose_headers=["Content-Disposition", "X-Request-ID"],
 )
+
+
+app.add_middleware(TraceRequests)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def trace_http_failure(request, exc):
+    # Do not echo arbitrary exception details into the application logs.
+    log.warning("request_rejected status=%s cause=%s", exc.status_code, _failure(exc))
+    return await http_exception_handler(request, exc)
 
 
 # ---------- helpers ---------------------------------------------------------
@@ -340,7 +433,7 @@ def health():
         app.state.mongo.admin.command("ping")
         mongo_ok = True
     except PyMongoError as e:
-        log.warning("health: mongo ping failed: %s", e)
+        log.warning("health: mongo ping failed: %s", _failure(e))
         mongo_ok = False
     return JSONResponse(
         content={
@@ -1034,7 +1127,7 @@ def merge_sessions(body: MergeBody):
     except HTTPException:
         raise  # 400 validation errors must stay client errors, not 500s
     except Exception as e:
-        log.error("merge-sessions FAILED: %s", e, exc_info=True)
+        log.error("merge-sessions FAILED: %s", _failure(e))
         raise HTTPException(status_code=500, detail=f"internal error: {e}")
 
     log.info("merge complete: target=%s sources=%s totalMoved=%d",
@@ -1273,7 +1366,7 @@ def migrate_to_daily_sessions(confirm: str = ""):
         samples.drop_index("session_ts_unique")
         log.info("migrate: dropped session_ts_unique index")
     except Exception as e:
-        log.info("migrate: drop_index skipped (%s)", e)
+        log.info("migrate: drop_index skipped (%s)", _failure(e))
 
     # 3. Rewrite sessionId on every sample using a server-side aggregation
     #    update so we don't pull the whole collection through Python.
@@ -1469,7 +1562,7 @@ def _record_backup(backups_coll, name: str, ts_ms: int, size_bytes: int,
             upsert=True,
         )
     except Exception as e:
-        log.warning("backup: failed to write telemetry to mongo: %s", e)
+        log.warning("backup: failed to write telemetry to mongo: %s", _failure(e))
 
 
 def _list_backups():
@@ -1510,7 +1603,7 @@ def list_backups():
             )
         }
     except Exception as e:
-        log.warning("list_backups: telemetry fetch failed: %s", e)
+        log.warning("list_backups: telemetry fetch failed: %s", _failure(e))
         telem_map = {}
 
     for entry in fs_entries:
@@ -1577,7 +1670,7 @@ def create_backup(source: str = Query(default="manual")):
 
     if result.returncode != 0:
         shutil.rmtree(dest, ignore_errors=True)
-        log.error("backup failed (source=%s): %s", source, result.stderr)
+        log.error("backup failed source=%s exit=%d", source, result.returncode)
         _record_backup(app.state.backups, ts_name, ts_ms, 0, elapsed, source, "failed")
         raise HTTPException(status_code=500, detail=f"mongodump failed: {result.stderr[:400]}")
 
@@ -1644,7 +1737,7 @@ def restore_backup(backup_name: str, confirm: str = Query(default="")):
 
     elapsed = round(time.monotonic() - t0, 2)
     if result.returncode != 0:
-        log.error("restore failed: %s", result.stderr)
+        log.error("restore failed exit=%d", result.returncode)
         raise HTTPException(status_code=500, detail=f"mongorestore failed: {result.stderr[:400]}")
 
     log.warning("restore: completed from %s in %.2fs", backup_name, elapsed)
@@ -1790,8 +1883,11 @@ async def ingest_csv(
     if len(body) > MAX_BODY_BYTES:
         raise HTTPException(status_code=413, detail=f"body > {MAX_BODY_BYTES} bytes")
 
-    log.info("ingest request sessionId=%s tracker=%s firmware=%s bodyBytes=%d ip=%s user=%s",
-             x_session_id, x_tracker_id, x_firmware, len(body), client_ip, username or "(none)")
+    raw_offset = request.headers.get("x-tracker-offset", "")
+    offset = int(raw_offset) if re.fullmatch(r"[0-9]{1,10}", raw_offset) else None
+    log.info("ingest_begin fw=%s bytes=%d offset=%s hash=%s",
+             (x_firmware or "-")[:32], len(body), offset, hashlib.sha256(body).hexdigest()[:12])
+    stage = "parse"
 
     try:
         text = body.decode("utf-8", errors="replace")
@@ -1799,6 +1895,7 @@ async def ingest_csv(
 
         receipt = {}
         if digest is not None:
+            stage = "validate"
             _checked_chunk(body, digest, x_tracker_id, docs, rejected)
             receipt = {"X-Tracker-Receipt": digest}
 
@@ -1831,8 +1928,10 @@ async def ingest_csv(
         if not docs:
             raise HTTPException(status_code=400, detail="no parseable rows")
 
+        stage = "insert"
         inserted, duplicates = _bulk_insert(app.state.samples, docs)
         if digest is not None:
+            stage = "confirm"
             _confirm_chunk(app.state.samples, x_session_id, docs)
 
         now_ms = int(time.time() * 1000)
@@ -1857,6 +1956,7 @@ async def ingest_csv(
         # NOTE: firstTsMs uses $min which means a subsequent upload with a smaller
         # but still-valid timestamp is fine (correct early boundary).  But we
         # must never let pre-2020 values reach here -- filtered above.
+        stage = "metadata"
         app.state.sessions.update_one(
             {"sessionId": x_session_id},
             {
@@ -1876,7 +1976,7 @@ async def ingest_csv(
         )
 
         log.info(
-            "ingest OK sessionId=%s received=%d valid=%d rejected=%d inserted=%d dup=%d "
+            "ingest_rows sessionId=%s received=%d valid=%d rejected=%d inserted=%d dup=%d "
             "firstTsMs=%d lastTsMs=%d ip=%s user=%s durationMs=%d",
             x_session_id, len(docs) + rejected, len(docs), rejected,
             inserted, duplicates, first_ts, last_ts, client_ip, username or "(none)",
@@ -1891,7 +1991,10 @@ async def ingest_csv(
                                           {"$max": {"samples": actual}})
 
         # Record one document per upload call for the upload-history UI.
+        stage = "history"
         app.state.uploads.insert_one({
+            "requestId": _request_id.get(),
+            "offsetBytes": offset,
             "sessionId":    x_session_id,
             "receivedAt":   now_ms,
             "clientIp":     client_ip,
@@ -1909,6 +2012,8 @@ async def ingest_csv(
             "chunkSHA256":  digest,
         })
 
+        log.info("ingest_committed receipt=%d inserted=%d duplicates=%d ms=%.1f",
+                 bool(receipt), inserted, duplicates, (time.monotonic()-_t0)*1000)
         return JSONResponse({
             "sessionId":   x_session_id,
             "received":    len(docs) + rejected,
@@ -1919,11 +2024,12 @@ async def ingest_csv(
             "firstTsMs":   first_ts,
             "lastTsMs":    last_ts,
         }, headers=receipt)
-    except HTTPException:
+    except HTTPException as exc:
+        log.warning("ingest_rejected stage=%s status=%d", stage, exc.status_code)
         raise  # 400/413 payload errors must stay client errors, not 500s
     except Exception as _e:
-        log.error("ingest sessionId=%s FAILED: %s", x_session_id, _e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"internal error: {_e}")
+        log.error("ingest_failed stage=%s cause=%s", stage, _failure(_e))
+        raise HTTPException(status_code=500, detail="ingest failed, see X-Request-ID") from None
 
 
 @app.post("/ingest/csv-merge")
@@ -1977,7 +2083,7 @@ async def ingest_csv_merge(
     except HTTPException:
         raise  # 400 payload errors must stay client errors, not 500s
     except Exception as e:
-        log.error("ingest-merge sessionId=%s FAILED: %s", x_session_id, e, exc_info=True)
+        log.error("ingest-merge FAILED: %s", _failure(e))
         raise HTTPException(status_code=500, detail=f"internal error: {e}")
 
     log.info("ingest-merge OK sessionId=%s valid=%d inserted=%d modified=%d unchanged=%d rejected=%d",
@@ -2659,7 +2765,7 @@ def analyze_coverage(
         if len(all_ids) > 10:
             coll.delete_many({"_id": {"$in": [d["_id"] for d in all_ids[10:]]}})
     except Exception as exc:
-        log.warning("analyze-coverage: failed to persist result: %s", exc)
+        log.warning("analyze-coverage: failed to persist result: %s", _failure(exc))
 
     return result
 

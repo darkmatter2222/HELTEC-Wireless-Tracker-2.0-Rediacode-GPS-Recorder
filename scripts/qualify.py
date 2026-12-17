@@ -1,5 +1,7 @@
 """Repeatable host, simulated server, V2 build and optional connected-device checks."""
 import argparse
+from datetime import datetime, timezone
+import shutil
 import hashlib
 import json
 import os
@@ -30,6 +32,35 @@ def resolve_port(name):
     return ports[0]
 
 
+class EvidencePort:
+    """Keep only selected trace records, including replies before a failed check."""
+    def __init__(self, port, output):
+        self.port = port
+        self.output = output
+
+    def write(self, data):
+        return self.port.write(data)
+
+    def readline(self):
+        raw = self.port.readline()
+        line = raw.decode("utf8", "replace").strip()
+        if line.startswith(("[DIAG] ", "[INPUT] ", "[POST] ", "[UPLOAD] ", "[LOG] ",
+                            "Backtrace:", "Guru Meditation Error:", "ELF file SHA256:")) or (
+                re.match(r"^\d+,\d+,[A-Z_]+,", line) and "boot=" in line):
+            self.output.write(json.dumps({"utc": datetime.now(timezone.utc).isoformat(),
+                                          "line": line[:1024]}) + "\n")
+            self.output.flush()
+        return raw
+
+    def journal(self):
+        self.write(b"LOG\n")
+        end = time.monotonic()+10
+        while time.monotonic() < end:
+            if b"bytes total)" in self.readline():
+                return True
+        return False
+
+
 def diagnostic(port, timeout=4):
     port.write(b"DIAG\n")
     end = time.monotonic() + timeout
@@ -43,11 +74,17 @@ def diagnostic(port, timeout=4):
         try:
             for key in ("input", "lost", "sampleDrops", "diskDrops", "recovery", "storage",
                         "screen", "events", "uptime", "dispatchMax", "pollMax", "uploaded",
-                        "failed", "ack", "total", "http", "enabled", "pending", "samples"):
+                        "failed", "ack", "total", "http", "enabled", "pending", "samples", "journal", "logLost", "clipped"):
                 fields[key] = int(fields[key])
         except (ValueError, KeyError):
             port.write(b"DIAG\n")
             continue
+        if not (re.fullmatch(r"[0-9a-f]{8}", fields.get("boot","")) and
+                re.fullmatch(r"[0-9a-f]{16}", fields.get("elf",""))):
+            port.write(b"DIAG\n")
+            continue
+        if not fields["journal"] or fields["logLost"] or fields["clipped"]:
+            raise RuntimeError("Incomplete journal, see trace.jsonl")
         if not fields["input"] or not fields["storage"] or any(
                 fields[key] for key in ("lost", "sampleDrops", "diskDrops", "recovery")):
             raise RuntimeError("Device reported input, storage or sample loss")
@@ -58,6 +95,7 @@ def diagnostic(port, timeout=4):
 def exercise(port, taps, seconds, sync, log):
     def observe():
         snapshot = diagnostic(port)
+        snapshot["hostUtc"] = datetime.now(timezone.utc).isoformat()
         log.write(json.dumps(snapshot) + "\n")
         log.flush()
         return snapshot
@@ -83,13 +121,13 @@ def exercise(port, taps, seconds, sync, log):
                 raise RuntimeError(f"Tap {i+1} not handled")
         if (current["events"] != previous["events"] + 1 or
                 current["screen"] != (previous["screen"] + 1) % 4 or
-                current["uptime"] < previous["uptime"]):
+                current["boot"] != previous["boot"] or current["uptime"] < previous["uptime"]):
             raise RuntimeError("Unexpected screen, input count or reboot")
         previous = current
     while time.monotonic() - start < seconds:
         time.sleep(max(0, min(1, seconds - (time.monotonic() - start))))
         current = observe()
-        if current["uptime"] < previous["uptime"]:
+        if current["boot"] != previous["boot"] or current["uptime"] < previous["uptime"]:
             raise RuntimeError("Device restarted during observation")
         previous = current
     if previous["dispatchMax"] > 100 or previous["pollMax"] > 30:
@@ -101,7 +139,18 @@ def exercise(port, taps, seconds, sync, log):
             "sync": "verified" if sync else "not requested"}
 
 
-def build(reports, env, flash):
+def build(reports, env, flash, out):
+    # Keep private local symbols for decoding PC addresses from a crash.
+    def symbols(root):
+        folder = Path(env.get("PLATFORMIO_BUILD_DIR", root / ".pio" / "build"))
+        if not folder.is_absolute():
+            folder = root / folder
+        elf = folder / ENV / "firmware.elf"
+        if not elf.is_file():
+            raise RuntimeError("Missing ELF symbols in " + str(folder))
+        reports["built_elf_sha256"] = hashlib.sha256(elf.read_bytes()).hexdigest()
+        shutil.copyfile(elf, out / "firmware.elf")
+
     # Never install test credentials in a user's working tree. A clean checkout
     # compiles a throwaway dual-profile image with unreachable .invalid URLs.
     secrets = ROOT / "src/secrets.h"
@@ -114,10 +163,10 @@ def build(reports, env, flash):
                        for i in ("", "2")) or ".invalid/" in text:
                 raise RuntimeError("Refusing flash without a configured local SSID and URL")
         subprocess.run(PIO + ["run", "-e", ENV], cwd=ROOT, env=env, check=True)
+        symbols(ROOT)
     else:
         if flash:
             raise RuntimeError("Refusing flash without local src/secrets.h")
-        import shutil
         reports["configuration"] = "temporary dual-profile test build"
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp)
@@ -132,6 +181,7 @@ def build(reports, env, flash):
                 text = re.sub(rf'({key}\s*=\s*)""', rf'\1"{value}"', text)
             (dest / "src/secrets.h").write_text(text, encoding="utf8")
             subprocess.run(PIO + ["run", "-e", ENV], cwd=dest, env=env, check=True)
+            symbols(dest)
 
 
 def main():
@@ -166,9 +216,20 @@ def main():
                             [PYTHON, "scripts/check_qualify.py"]):
                 subprocess.run(command, cwd=ROOT, env=env, check=True)
             report["fixture_sha256"] = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        report["viewer"] = "NOT RUN (requires Node 20+)"
+        if shutil.which("node"):
+            version = subprocess.check_output(["node","-p","process.versions.node"], text=True)
+            if int(version.split(".")[0]) >= 20:
+                subprocess.run(["node", "scripts/check_viewer_trace.mjs"], cwd=ROOT, check=True)
+                report["viewer"] = "PASS"
         report["host"] = "PASS"
         report["build"] = "RUNNING"
-        build(report, env, args.flash)
+        build(report, env, args.flash, out)
+        revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                                  capture_output=True, text=True)
+        report["checkout"] = revision.stdout.strip() or "unknown"
+        report["modified"] = bool(subprocess.run(["git","status","--porcelain","--","src",
+                                  "platformio.ini","hardware"],cwd=ROOT,capture_output=True).stdout)
         report["build"] = "PASS"
         if args.port:
             report["device"] = "RUNNING"
@@ -182,8 +243,22 @@ def main():
                 ser.port = name
                 ser.open()
                 ser.reset_input_buffer()
-                with (out / "diagnostics.jsonl").open("w", encoding="utf8") as log:
-                    report["device"] = exercise(ser, args.taps, args.seconds, args.sync, log)
+                with (out / "trace.jsonl").open("w", encoding="utf8") as stream:
+                    port = EvidencePort(ser, stream)
+                    try:
+                        with (out / "diagnostics.jsonl").open("w", encoding="utf8") as log:
+                            report["device"] = exercise(port, args.taps, args.seconds, args.sync, log)
+                    finally:
+                        try:
+                            report["journal_dump"] = port.journal()
+                        except (OSError, serial.SerialException):
+                            report["journal_dump"] = False
+                    match = report["built_elf_sha256"].startswith(report["device"]["first"]["elf"])
+                    report["symbols_match_device"] = match
+                    if args.flash and not match:
+                        raise RuntimeError("Flashed firmware and archived symbols differ")
+                    if not report["journal_dump"]:
+                        raise RuntimeError("Journal dump incomplete")
             if args.legacy_device_suite:
                 subprocess.run([PYTHON, "scripts/test_device.py", "--port", name], cwd=ROOT, check=True)
                 report["legacy_exit"] = 0

@@ -1,3 +1,4 @@
+#include "event_log.h"
 #include "gps_module.h"
 #include "config.h"
 #include "gps_epoch.h"
@@ -71,6 +72,7 @@ void GpsModule::update() {
 bool GpsModule::autoBaudIfSilent(uint32_t silenceMs) {
     if (lastByteMs_ != 0 && (millis() - lastByteMs_) < silenceMs) return true;
     // Re-run the begin() probe sequence.
+    TRACK_EVENT("GPS", "reprobe silenceMs=%u", (unsigned)silenceMs);
     log_w("GPS: %u ms of silence, re-probing bauds...", (unsigned)silenceMs);
     begin();
     return (lastByteMs_ != 0 && (millis() - lastByteMs_) < 1000);

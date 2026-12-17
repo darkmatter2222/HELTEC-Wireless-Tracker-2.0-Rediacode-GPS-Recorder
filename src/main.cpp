@@ -51,6 +51,7 @@ static void loadDoseFromNvs() {
 static void saveDoseToNvs() {
     Preferences p;
     if (!p.begin("dose", false) || p.putFloat("usv", gTripDoseMicroSv) != sizeof(float)) {
+        TRACK_EVENT("NVS", "dose_checkpoint_failed");
         Serial.println("[DOSE] checkpoint failed");
         return;
     }
@@ -59,6 +60,7 @@ static void saveDoseToNvs() {
     gLastSavedDoseUSv = gTripDoseMicroSv;
 }
 static void resetDose() {
+    TRACK_EVENT("DOSE", "reset_by_user");
     Serial.printf("[DOSE] reset by user (was %.4f uSv)\n", gTripDoseMicroSv);
     gTripDoseMicroSv = 0.0f;
     gLastDoseMs      = 0;
@@ -94,15 +96,19 @@ static void writerWorker(void*) {
     WriteRecord row;
     for (;;) {
         if (xQueueReceive(writes, &row, portMAX_DELAY) != pdTRUE) continue;
+        const uint32_t count = gStore.lifetimeSamples();
         if (row.event) {
             gStore.appendEvent(row.ts, row.event, String(row.id));
-            continue;
-        }
-        const uint32_t count = gStore.lifetimeSamples();
-        gStore.append(0, row.ts, row.dose, row.cps, true, row.lat, row.lng,
+        } else gStore.append(0, row.ts, row.dose, row.cps, true, row.lat, row.lng,
                       String(row.id), row.speed, row.bearing, row.altitude,
                       row.hdop, row.accuracy);
-        if (count == gStore.lifetimeSamples()) ++writeLoss;
+        if (count == gStore.lifetimeSamples()) {
+            const unsigned lost = ++writeLoss;
+            if ((lost & (lost - 1)) == 0)
+                TRACK_EVENT("WRITE_FAIL", "type=%s lost=%u diskDrops=%u queue=%u",
+                            row.event ? row.event : "sample", lost, (unsigned)gStore.droppedByDiskFull(),
+                            (unsigned)uxQueueMessagesWaiting(writes));
+        }
     }
 }
 
@@ -346,6 +352,9 @@ void setup() {
         gWifi.begin(&gStore);
     }
 
+    TRACK_EVENT("INIT", "input=%d writer=%d recovery=%d wifi=%d heap=%u",
+                inputWorker, writes != nullptr, gStore.recoveryOnly(), gWifi.enabled(),
+                (unsigned)ESP.getFreeHeap());
     gUi.setSources(&gGps, &gStore, &gRadia);
     gUi.setWifi(&gWifi);
     gUi.setRadiaState(RadiaCode::State::Idle, String());
@@ -478,12 +487,13 @@ static void handleSerialCommand(const String& line) {
             return;
         }
         Serial.println("[SYNC] kicking upload task...");
+        TRACK_EVENT("SYNC", "from=serial");
         gWifi.requestNow();
         Serial.println("[SYNC] (running in background; check WIFISTAT)");
         return;
     }
     if (upper == "DIAG") {
-        Serial.printf("[DIAG] fw=%s uptime=%u screen=%u input=%d events=%u lost=%u pollMax=%u dispatchMax=%u sampleDrops=%u diskDrops=%u recovery=%d stage=%s ack=%u total=%u http=%d uploaded=%u failed=%u storage=%d enabled=%d pending=%u samples=%u net=%u reason=%u gate=%d mv=%d heap=%u\n",
+        Serial.printf("[DIAG] fw=%s uptime=%u screen=%u input=%d events=%u lost=%u pollMax=%u dispatchMax=%u sampleDrops=%u diskDrops=%u recovery=%d stage=%s ack=%u total=%u http=%d uploaded=%u failed=%u storage=%d enabled=%d pending=%u samples=%u net=%u reason=%u gate=%d mv=%d heap=%u boot=%08x elf=%s journal=%d logLost=%u clipped=%u\n",
                       cfg::FW_VERSION, (unsigned)millis(), (unsigned)gUi.screen(), (int)inputWorker,
                       (unsigned)dispatched, (unsigned)missedButtons.load(),
                       (unsigned)worstPollMs.load(), (unsigned)maxDispatchMs,
@@ -494,7 +504,9 @@ static void handleSerialCommand(const String& line) {
                       (int)(writes != nullptr), (int)gWifi.enabled(), (unsigned)gWifi.queued(),
                       (unsigned)gStore.sampleCount(), (unsigned)gWifi.activeNet(),
                       (unsigned)gWifi.disconnectReason(), (int)gWifi.vbatGateOpen(),
-                      (int)(trackerLastVbat() * 1000), (unsigned)ESP.getFreeHeap());
+                      (int)(trackerLastVbat() * 1000), (unsigned)ESP.getFreeHeap(),
+                      (unsigned)event_log::bootId(), event_log::buildId(), event_log::ready(), (unsigned)event_log::lost(),
+                      (unsigned)event_log::truncated());
         return;
     }
     if (upper == "UITAP") {
@@ -574,6 +586,7 @@ static void handleSerialCommand(const String& line) {
             return;
         }
         uint32_t removed = gStore.wipeAll();
+        TRACK_EVENT("WIPE", "removed=%u", (unsigned)removed);
         Serial.printf("[WIPE-DONE] removed=%u\n", (unsigned)removed);
         return;
     }
@@ -684,7 +697,7 @@ static void handleSerialCommand(const String& line) {
         }
         return;
     }
-    Serial.printf("[CMD] unknown '%s' (use ?)\n", line.c_str());
+    Serial.println("[CMD] unknown (use ?)");
 }
 
 static void pollSerialCommands() {
@@ -730,13 +743,13 @@ void loop() {
     // transition (and GPS_REGAINED when the fix comes back) so the viewer
     // can break its polyline cleanly at the gap.
     //
-    // Both events are gated on (a) we have a usable UTC timestamp and
-    // (b) recording is already in progress today (no point creating an
-    // orphan day file just to record "we never had a fix today").
+    // A transition requires a prior fix and a peer. The writer checks UTC.
     {
         static bool hadFix = false;
         static bool seenFix = false;
         const bool fix = gGps.hasFix();
+        if (fix != hadFix)
+            TRACK_EVENT("GPS", "fix=%d sats=%u baud=%u", fix, (unsigned)gGps.satellites(), (unsigned)gGps.baud());
         if (fix != hadFix && seenFix && currentPeer.addr[0]) {
             WriteRecord transition{};
             transition.ts = gGps.bestEpochMs();
@@ -750,7 +763,7 @@ void loop() {
         hadFix = fix;
     }
 
-    // Drain pending sample from BLE callback. Filesystem work runs here
+    // Drain a pending sample from the BLE callback.
     // The writer owns append operations. The UI never waits on flash writes.
     Measurement m;
     if (measurements && xQueueReceive(measurements, &m, 0) == pdTRUE) {
@@ -789,6 +802,12 @@ void loop() {
                 crashGap = false;
             }
             enqueueWrite(row);
+        } else {
+            static uint32_t skipped = 0;
+            ++skipped;
+            if ((skipped & (skipped-1)) == 0)
+                TRACK_EVENT("SKIP", "count=%u validTime=%d ageMs=%u fix=%d", (unsigned)skipped,
+                            ts >= gepoch::MIN_VALID_TS_MS, (unsigned)age, gGps.hasFix());
         }
         const uint32_t dt = r.timestampMs - gLastDoseMs;
         if (gLastDoseMs && dt < 10000 && r.uSvPerHour > 0)
@@ -858,6 +877,7 @@ void loop() {
                     break;
                 case Ui::ACTION_FORCE_SYNC:
                     Serial.println("[UI] STORAGE long-press: forcing sync now");
+                    TRACK_EVENT("SYNC", "from=ui");
                     gWifi.requestNow();
                     break;
                 default: break;
@@ -902,6 +922,15 @@ void loop() {
     }
     if ((now - lastBeat) > cfg::HEARTBEAT_MS) {
         lastBeat = now;
+        static uint32_t previousLoss = 0;
+        const uint32_t losses = droppedReadings.load() + missedButtons.load() + writeLoss.load();
+        if (losses != previousLoss) {
+            TRACK_EVENT("LOSS", "ble=%u buttons=%u writes=%u disk=%u heap=%u",
+                        (unsigned)droppedReadings.load(), (unsigned)missedButtons.load(),
+                        (unsigned)writeLoss.load(), (unsigned)gStore.droppedByDiskFull(),
+                        (unsigned)ESP.getFreeHeap());
+            previousLoss = losses;
+        }
         Serial.printf("[HB] uptime=%lus fix=%d sats=%u hdop=%.2f acc=%.1fm gpsB=%u gpsAge=%ums baud=%u rcState=%d rec=%d samples=%u life=%u dose=%.4fuSv\n",
                       (unsigned long)(now / 1000),
                       (int)gGps.hasFix(),
@@ -922,7 +951,21 @@ void loop() {
     static uint32_t lastDraw = 0;
     if (press.event != Button::NONE || now - lastDraw >= cfg::UI_TICK_MS) {
         lastDraw = now;
+        const uint32_t drawStart = millis();
         gUi.tick();
+        if (press.event != Button::NONE) {
+            const uint32_t end = millis();
+            Serial.printf("[INPUT] event=%u type=%d screen=%d latencyMs=%u drawMs=%u at=main.cpp:%d\n",
+                          (unsigned)dispatched, (int)press.event, (int)gUi.screen(),
+                          (unsigned)(end-press.when), (unsigned)(end-drawStart), __LINE__);
+            static uint32_t lastSlow = 0;
+            if (end-press.when > 100 && (!lastSlow || end-lastSlow >= 10000)) {
+                lastSlow = end;
+                TRACK_EVENT("SLOW_UI", "screen=%d totalMs=%u drawMs=%u pollMax=%u",
+                            (int)gUi.screen(), (unsigned)(end-press.when),
+                            (unsigned)(end-drawStart), (unsigned)worstPollMs.load());
+            }
+        }
     }
     delay(2);
 }

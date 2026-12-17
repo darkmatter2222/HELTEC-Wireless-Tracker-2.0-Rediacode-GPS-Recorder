@@ -10,7 +10,7 @@ class FakeUSB:
         self.state=dict(fw=qualify.VERSION, input=1, lost=0, sampleDrops=0, diskDrops=0,
                         recovery=0, storage=1, screen=0, events=0, uptime=5, dispatchMax=4,
                         pollMax=6, uploaded=0, failed=0, ack=0, total=9000, http=0, enabled=1,
-                        pending=1, samples=0)
+                        pending=1, samples=0, journal=1, logLost=0, clipped=0, boot="abcdef00", elf="1234567890abcdef")
         self.state.update(extra)
         self.sent=[]
 
@@ -44,11 +44,24 @@ class Runner(unittest.TestCase):
             self.assertEqual(qualify.diagnostic(usb)["screen"],0)
         self.assertEqual(usb.sent,[b"DIAG\n"]*2)
 
+    def test_filtered_evidence(self):
+        usb=FakeUSB()
+        log=StringIO()
+        port=qualify.EvidencePort(usb,log)
+        with patch.object(usb,"readline",side_effect=[
+                b"[GPS] lat=private\n", b"[POST] trace=123\n",
+                b"25,25,ACK,boot=ff seq=2\n", b"--- (100 bytes total) ---\n"]):
+            self.assertTrue(port.journal())
+        self.assertNotIn("private",log.getvalue())
+        self.assertIn("trace=123",log.getvalue())
+        self.assertIn("seq=2",log.getvalue())
+        self.assertEqual(usb.sent,[b"LOG\n"])
+
     def test_upload(self):
         self.assertEqual(qualify.exercise(FakeUSB(),4,0,True,StringIO())['sync'],'verified')
 
     def test_false_success(self):
-        for state in [dict(fw='old'),dict(lost=1),dict(storage=0),dict(sampleDrops=1),
+        for state in [dict(fw='old'),dict(journal=0),dict(logLost=3),dict(clipped=1),dict(lost=1),dict(storage=0),dict(sampleDrops=1),
                       dict(recovery=1),dict(screen=4),dict(pending=0),dict(dispatchMax=101)]:
             with self.subTest(state=state), self.assertRaises(RuntimeError):
                 qualify.exercise(FakeUSB(**state),1,0,True,StringIO())

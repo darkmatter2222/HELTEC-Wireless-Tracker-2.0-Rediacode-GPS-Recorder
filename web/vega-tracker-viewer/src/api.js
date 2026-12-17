@@ -8,6 +8,31 @@ export const API_BASE =
   import.meta.env.VITE_API_URL ||
   '/api';
 
+// Use the API trace ID even on rejected requests. Never print the URL,
+// query string, authorization, response body or user-entered identifiers.
+async function tracedFetch(url, options = {}) {
+  const start = performance.now();
+  const headers = new Headers(options.headers);
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const id = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  headers.set('X-Request-ID', id);
+  const method = options.method || 'GET';
+  try {
+    const response = await fetch(url, { ...options, headers });
+    const echoed = response.headers.get('X-Request-ID');
+    const trace = /^[a-f0-9-]{16,64}$/i.test(echoed || '') ? echoed : id;
+    const report = { trace, method, status: response.status,
+      ms: Math.round(performance.now() - start) };
+    if (!response.ok) console.warn('[tracker] HTTP failure', report);
+    else console.debug('[tracker] response', report);
+    return response;
+  } catch (err) {
+    console.warn('[tracker] network failure', { trace: id, method,
+      ms: Math.round(performance.now() - start) });
+    throw err;
+  }
+}
+
 // ---- IndexedDB session-row cache -------------------------------------------
 // Cache key = sessionId + ":" + lastTsMs.  Auto-invalidates whenever the
 // session receives new uploads (lastTsMs advances).  Falls back silently if
@@ -59,7 +84,7 @@ async function _idbPut(key, value) {
 export async function fetchSessions({ includeDeleted = false } = {}) {
   const params = new URLSearchParams({ limit: 500 });
   if (includeDeleted) params.set('include_deleted', 'true');
-  const r = await fetch(`${API_BASE}/sessions?${params}`);
+  const r = await tracedFetch(`${API_BASE}/sessions?${params}`);
   if (!r.ok) throw new Error(`sessions ${r.status}`);
   const data = await r.json();
   return data.sessions ?? [];  // API returns {sessions, total}; consumers expect an array
@@ -97,7 +122,7 @@ export async function fetchSessionRows(sessionId, { pageSize = 5000, totalHint =
     let skip = 0;
     rows = [];
     for (;;) {
-      const r = await fetch(
+      const r = await tracedFetch(
         `${API_BASE}/sessions/${encodeURIComponent(sessionId)}?limit=${pageSize}&skip=${skip}`
       );
       if (!r.ok) throw new Error(`session ${sessionId} ${r.status}`);
@@ -125,7 +150,7 @@ export async function fetchAreaSessions({ minLat, maxLat, minLng, maxLng }) {
     min_lat: minLat, max_lat: maxLat,
     min_lng: minLng, max_lng: maxLng,
   });
-  const r = await fetch(`${API_BASE}/sessions/area?${params}`);
+  const r = await tracedFetch(`${API_BASE}/sessions/area?${params}`);
   if (!r.ok) throw new Error(`area-search ${r.status}`);
   return r.json();
 }
@@ -134,7 +159,7 @@ export async function fetchAreaSessions({ minLat, maxLat, minLng, maxLng }) {
  *  Each entry: receivedAt, payloadBytes, rowsSeen/Accepted/Rejected/Inserted/Duplicate,
  *  clientIp, username, firmware, trackerId, durationMs, httpStatus. */
 export async function fetchSessionUploads(sessionId, limit = 100) {
-  const r = await fetch(
+  const r = await tracedFetch(
     `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/uploads?limit=${limit}`
   );
   if (!r.ok) throw new Error(`session uploads ${r.status}`);
@@ -145,7 +170,7 @@ export async function fetchSessionUploads(sessionId, limit = 100) {
  *  Each entry: {date, uploads, rowsInserted, rowsRejected}
  *  Date is YYYY-MM-DD in America/New_York timezone. */
 export async function fetchDailyStats(days = 90) {
-  const r = await fetch(`${API_BASE}/admin/daily-stats?days=${days}`);
+  const r = await tracedFetch(`${API_BASE}/admin/daily-stats?days=${days}`);
   if (!r.ok) throw new Error(`daily-stats ${r.status}`);
   return r.json();
 }
@@ -154,7 +179,7 @@ export async function fetchDailyStats(days = 90) {
 
 /** Rename a session (sets displayName field; sessionId is not changed). */
 export async function renameSession(sessionId, displayName) {
-  const r = await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}`, {
+  const r = await tracedFetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ displayName }),
@@ -168,7 +193,7 @@ export async function renameSession(sessionId, displayName) {
 
 /** Soft-delete a session (sets deletedAt; samples untouched; recoverable via restoreSession). */
 export async function deleteSession(sessionId) {
-  const r = await fetch(
+  const r = await tracedFetch(
     `${API_BASE}/sessions/${encodeURIComponent(sessionId)}?confirm=DELETE_CONFIRMED`,
     { method: 'DELETE' }
   );
@@ -181,7 +206,7 @@ export async function deleteSession(sessionId) {
 
 /** Restore a soft-deleted session (clears deletedAt; all samples still intact). */
 export async function restoreSession(sessionId) {
-  const r = await fetch(
+  const r = await tracedFetch(
     `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/restore`,
     { method: 'PATCH' }
   );
@@ -195,7 +220,7 @@ export async function restoreSession(sessionId) {
 /** Permanently purge a session and ALL its samples.
  *  Session must already be soft-deleted. This is irreversible. */
 export async function purgeSession(sessionId) {
-  const r = await fetch(
+  const r = await tracedFetch(
     `${API_BASE}/admin/purge/${encodeURIComponent(sessionId)}?confirm=PURGE_CONFIRMED`,
     { method: 'POST' }
   );
@@ -208,7 +233,7 @@ export async function purgeSession(sessionId) {
 
 /** Merge source sessions into targetId. Sources are removed after merge. */
 export async function mergeSessions(sourceIds, targetId) {
-  const r = await fetch(`${API_BASE}/admin/merge-sessions`, {
+  const r = await tracedFetch(`${API_BASE}/admin/merge-sessions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sourceIds, targetId }),
@@ -231,7 +256,7 @@ export function exportSession(sessionId, format = 'radiacode') {
 
 /** POST bulk export — multiple sessions merged into one CSV download. */
 export async function exportBulk(ids, format = 'radiacode') {
-  const r = await fetch(`${API_BASE}/sessions/export-bulk`, {
+  const r = await tracedFetch(`${API_BASE}/sessions/export-bulk`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ids, format }),
@@ -259,19 +284,19 @@ function _triggerDownload(url, filename) {
 // ---- database stats & backups ----------------------------------------------
 
 export async function fetchDbStats() {
-  const r = await fetch(`${API_BASE}/admin/db-stats`);
+  const r = await tracedFetch(`${API_BASE}/admin/db-stats`);
   if (!r.ok) throw new Error(`db-stats ${r.status}`);
   return r.json();
 }
 
 export async function fetchBackups() {
-  const r = await fetch(`${API_BASE}/admin/backups`);
+  const r = await tracedFetch(`${API_BASE}/admin/backups`);
   if (!r.ok) throw new Error(`backups ${r.status}`);
   return r.json();
 }
 
 export async function createBackup() {
-  const r = await fetch(`${API_BASE}/admin/backup`, { method: 'POST' });
+  const r = await tracedFetch(`${API_BASE}/admin/backup`, { method: 'POST' });
   if (!r.ok) {
     const msg = await r.text().catch(() => r.status);
     throw new Error(`backup failed: ${msg}`);
@@ -280,7 +305,7 @@ export async function createBackup() {
 }
 
 export async function deleteBackup(name) {
-  const r = await fetch(
+  const r = await tracedFetch(
     `${API_BASE}/admin/backup/${encodeURIComponent(name)}?confirm=DELETE_CONFIRMED`,
     { method: 'DELETE' }
   );
@@ -295,13 +320,13 @@ export async function deleteBackup(name) {
 
 export async function fetchMissions(status = null) {
   const params = status ? `?status=${encodeURIComponent(status)}` : '';
-  const r = await fetch(`${API_BASE}/missions${params}`);
+  const r = await tracedFetch(`${API_BASE}/missions${params}`);
   if (!r.ok) throw new Error(`missions ${r.status}`);
   return r.json();
 }
 
 export async function createMission({ name, polygon, centroid, areaKm2 = 0, score = 0, notes = '' }) {
-  const r = await fetch(`${API_BASE}/missions`, {
+  const r = await tracedFetch(`${API_BASE}/missions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name, polygon, centroid, areaKm2, score, notes }),
@@ -314,7 +339,7 @@ export async function createMission({ name, polygon, centroid, areaKm2 = 0, scor
 }
 
 export async function updateMission(missionId, updates) {
-  const r = await fetch(`${API_BASE}/missions/${encodeURIComponent(missionId)}`, {
+  const r = await tracedFetch(`${API_BASE}/missions/${encodeURIComponent(missionId)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(updates),
@@ -327,7 +352,7 @@ export async function updateMission(missionId, updates) {
 }
 
 export async function deleteMission(missionId) {
-  const r = await fetch(`${API_BASE}/missions/${encodeURIComponent(missionId)}`, {
+  const r = await tracedFetch(`${API_BASE}/missions/${encodeURIComponent(missionId)}`, {
     method: 'DELETE',
   });
   if (!r.ok) {
@@ -340,7 +365,7 @@ export async function deleteMission(missionId) {
 // Historical coverage grid for the live-tracking overlay.
 // Returns { cells: [{lat, lng, avgDose, count}], coveragePct, sampleCount }
 export async function fetchMissionCoverageGrid(missionId) {
-  const r = await fetch(
+  const r = await tracedFetch(
     `${API_BASE}/missions/${encodeURIComponent(missionId)}/coverage-grid`
   );
   if (!r.ok) throw new Error(`mission coverage-grid ${r.status}`);
@@ -365,7 +390,7 @@ export async function analyzeCoverage({
     min_zone_sq_mi: minZoneSqMi,
     dist_peak_km:   distPeakKm,
   });
-  const r = await fetch(`${API_BASE}/explorer/analyze-coverage?${params}`, { method: 'POST' });
+  const r = await tracedFetch(`${API_BASE}/explorer/analyze-coverage?${params}`, { method: 'POST' });
   if (!r.ok) {
     const msg = await r.text().catch(() => r.status);
     throw new Error(`coverage analysis failed: ${msg}`);
@@ -374,7 +399,7 @@ export async function analyzeCoverage({
 }
 
 export async function fetchLatestAnalysis() {
-  const r = await fetch(`${API_BASE}/explorer/analyses/latest`);
+  const r = await tracedFetch(`${API_BASE}/explorer/analyses/latest`);
   if (r.status === 404) return null;
   if (!r.ok) throw new Error(`fetch latest analysis: ${r.status}`);
   return r.json();
@@ -387,7 +412,7 @@ export async function fetchZoneCoverage({ minLat, maxLat, minLng, maxLng, gridDe
     grid_deg: gridDeg, max_speed_kph: maxSpeedKph,
     max_hdop: maxHdop, max_accuracy_m: maxAccuracyM,
   });
-  const r = await fetch(`${API_BASE}/explorer/zone-coverage?${params}`);
+  const r = await tracedFetch(`${API_BASE}/explorer/zone-coverage?${params}`);
   if (!r.ok) throw new Error(`zone-coverage ${r.status}`);
   return r.json();
 }
@@ -396,13 +421,13 @@ export async function fetchZoneCoverage({ minLat, maxLat, minLng, maxLng, gridDe
 
 export async function fetchLiveSamples({ sinceMs = 0, limit = 20 } = {}) {
   const params = new URLSearchParams({ since_ms: sinceMs, limit });
-  const r = await fetch(`${API_BASE}/explorer/live-samples?${params}`);
+  const r = await tracedFetch(`${API_BASE}/explorer/live-samples?${params}`);
   if (!r.ok) throw new Error(`live-samples ${r.status}`);
   return r.json();
 }
 
 export async function restoreBackup(name) {
-  const r = await fetch(
+  const r = await tracedFetch(
     `${API_BASE}/admin/restore/${encodeURIComponent(name)}?confirm=RESTORE_CONFIRMED`,
     { method: 'POST' }
   );
@@ -422,7 +447,7 @@ export async function restoreBackup(name) {
  * @returns {{ rowCount, estimatedBytes, estimatedMB, estimatedFiles }}
  */
 export async function fetchExportPreview(startMs, endMs, gpsOnly = false) {
-  const r = await fetch(`${API_BASE}/export/time-range/preview?startMs=${startMs}&endMs=${endMs}&gpsOnly=${gpsOnly}`);
+  const r = await tracedFetch(`${API_BASE}/export/time-range/preview?startMs=${startMs}&endMs=${endMs}&gpsOnly=${gpsOnly}`);
   if (!r.ok) {
     const msg = await r.text().catch(() => r.status);
     throw new Error(msg);
@@ -439,7 +464,7 @@ export async function fetchExportPreview(startMs, endMs, gpsOnly = false) {
  * @param {number} maxBytesPerFile  default 10 MB
  */
 export async function exportTimeRange(startMs, endMs, format = 'radiacode_txt', maxBytesPerFile = 10 * 1024 * 1024, label = '', gpsOnly = false) {
-  const r = await fetch(`${API_BASE}/export/time-range`, {
+  const r = await tracedFetch(`${API_BASE}/export/time-range`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ startMs, endMs, format, maxBytesPerFile, label, gpsOnly }),

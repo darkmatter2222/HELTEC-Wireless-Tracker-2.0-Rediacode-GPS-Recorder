@@ -628,13 +628,22 @@ bool SessionStore::resumeIfActive() {
     return false;
 }
 
+// Single writer. Each rejection site reports the first failure and then
+// powers of two to bound flash wear during long storage outages.
+#define STORE_REJECT() do { \
+    static uint32_t failures = 0; \
+    ++failures; \
+    if ((failures & (failures-1)) == 0) \
+        TRACK_EVENT("STORE_REJECT", "siteCount=%u", (unsigned)failures); \
+} while (0)
+
 void SessionStore::append(uint32_t /*tsLow*/, uint64_t timestampMsFull,
                           float uSvPerHour, float cps,
                           bool hasGps, double lat, double lng,
                           const String& deviceId,
                           float speedKph, float bearingDeg,
                           float altitudeM, float hdop, float accuracyM) {
-    if (!hasUsableBackend()) return;
+    if (!hasUsableBackend()) { STORE_REJECT(); return; }
 
     // ---- Always-on contract gates ----------------------------------------
     // No GPS fix => sample is discarded entirely. The device's purpose is
@@ -646,16 +655,16 @@ void SessionStore::append(uint32_t /*tsLow*/, uint64_t timestampMsFull,
             Serial.printf("[REC] skip: no GPS fix (skipped=%u)\n",
                           (unsigned)skippedNoGps);
         }
-        return;
+        STORE_REJECT(); return;
     }
     constexpr uint64_t MIN_VALID_TS_MS = gepoch::MIN_VALID_TS_MS;
-    if (timestampMsFull < MIN_VALID_TS_MS) return;
+    if (timestampMsFull < MIN_VALID_TS_MS) { STORE_REJECT(); return; }
 
     String day = dayIdFromEpochMs(timestampMsFull);
-    if (day.length() != 10) return;
+    if (day.length() != 10) { STORE_REJECT(); return; }
 
     Lock lk(mutex_);
-    if (!lk || recoveryOnly_) return;
+    if (!lk || recoveryOnly_) { STORE_REJECT(); return; }
     event_log::markPhase("ST_APPEND");
 
     if ((lifetimeSamples_ & 63u) == 0) refreshUsedCache_();
@@ -675,7 +684,7 @@ void SessionStore::append(uint32_t /*tsLow*/, uint64_t timestampMsFull,
                           (unsigned)droppedByDisk_, (unsigned)percentUsed(),
                           cfg::DISK_RESERVE_PCT);
         }
-        return;
+        STORE_REJECT(); return;
     }
 
     // ---- Auto-rotate on day rollover / first sample ---------------------
@@ -690,12 +699,12 @@ void SessionStore::append(uint32_t /*tsLow*/, uint64_t timestampMsFull,
             // Day boundary crossed mid-trip. Rotate previous day's file
             // immediately so the uploader can post it without waiting.
             event_log::markPhase("ST_ROTATE_DAY");
-            if (!rotateActiveToPending_()) return;
+            if (!rotateActiveToPending_()) { STORE_REJECT(); return; }
         }
         event_log::markPhase("ST_OPEN_DAY");
         if (!openDayFile_(day)) {
             event_log::markPhase("ST_OPEN_FAIL");
-            return;
+            STORE_REJECT(); return;
         }
     }
 
@@ -714,23 +723,23 @@ void SessionStore::append(uint32_t /*tsLow*/, uint64_t timestampMsFull,
                        (unsigned long long)timestampMsFull,
                        uSvPerHour, cps, lat, lng, deviceId.c_str(),
                        spd, brg, alt, hdp, acc);
-    if (len <= 0 || (size_t)len >= sizeof(line)) { log_e("invalid CSV row length"); return; }
+    if (len <= 0 || (size_t)len >= sizeof(line)) { log_e("invalid CSV row length"); STORE_REJECT(); return; }
 
     String path = pathFor(activeId_);
     if (backend_ == Backend::SdFat) {
         FsFile f = gSdFat.open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND);
-        if (!f) { log_w("append: open failed"); return; }
-        if (f.write((const uint8_t*)line, (size_t)len) != (size_t)len) { log_e("short write"); f.close(); return; }
+        if (!f) { log_w("append: open failed"); STORE_REJECT(); return; }
+        if (f.write((const uint8_t*)line, (size_t)len) != (size_t)len) { log_e("short write"); f.close(); STORE_REJECT(); return; }
         f.close();
         usedCache_ += (size_t)len;   // disk-reserve gate (v2.4), O(1) at 1 Hz
         ++sampleCount_;
         ++lifetimeSamples_;
         return;
     }
-    if (!fs_) return;
+    if (!fs_) { STORE_REJECT(); return; }
     event_log::markPhase("ST_OPEN_APPEND");
     File f = fs_->open(path, "a");
-    if (!f) { log_w("append: open failed"); event_log::markPhase("ST_OPEN_FAIL2"); return; }
+    if (!f) { log_w("append: open failed"); event_log::markPhase("ST_OPEN_FAIL2"); STORE_REJECT(); return; }
     event_log::markPhase("ST_WRITE");
     size_t written = f.print(line);
     event_log::markPhase("ST_CLOSE");
@@ -739,7 +748,7 @@ void SessionStore::append(uint32_t /*tsLow*/, uint64_t timestampMsFull,
     if ((int)written < len) {
         Serial.printf("[REC] WRITE ERR: tried %d bytes wrote %u heap=%u\n",
                       len, (unsigned)written, (unsigned)ESP.getFreeHeap());
-        return;
+        STORE_REJECT(); return;
     }
     usedCache_ += (size_t)len;   // disk-reserve gate (v2.4), O(1) at 1 Hz
     ++sampleCount_;
@@ -758,26 +767,26 @@ void SessionStore::append(uint32_t /*tsLow*/, uint64_t timestampMsFull,
 void SessionStore::appendEvent(uint64_t timestampMsFull,
                                const char* eventTag,
                                const String& deviceId) {
-    if (!hasUsableBackend()) return;
-    if (!eventTag || !eventTag[0]) return;
+    if (!hasUsableBackend()) { STORE_REJECT(); return; }
+    if (!eventTag || !eventTag[0]) { STORE_REJECT(); return; }
     constexpr uint64_t MIN_VALID_TS_MS = gepoch::MIN_VALID_TS_MS;
-    if (timestampMsFull < MIN_VALID_TS_MS) return;
+    if (timestampMsFull < MIN_VALID_TS_MS) { STORE_REJECT(); return; }
 
     String day = dayIdFromEpochMs(timestampMsFull);
-    if (day.length() != 10) return;
+    if (day.length() != 10) { STORE_REJECT(); return; }
 
     Lock lk(mutex_);
-    if (!lk || recoveryOnly_) return;
+    if (!lk || recoveryOnly_) { STORE_REJECT(); return; }
     // Disk-reserve gate (v2.4), same rationale as append(): on a near-full
     // volume the open below is the commit that would ENOSPC-panic.
     if (!dgate::appendAllowed(totalBytes(), usedCache_,
                               cfg::MAX_LINE_BYTES, cfg::DISK_RESERVE_PCT)) {
         ++droppedByDisk_;
-        return;
+        STORE_REJECT(); return;
     }
 
-    if (recording_ && activeId_ != day && !rotateActiveToPending_()) return;
-    if (!recording_ && !openDayFile_(day)) return;
+    if (recording_ && activeId_ != day && !rotateActiveToPending_()) { STORE_REJECT(); return; }
+    if (!recording_ && !openDayFile_(day)) { STORE_REJECT(); return; }
     // Schema: timestamp, uSv, cps, lat, lng, deviceId, speed, bearing, alt,
     // hdop, event, accuracyM. Numerics are 0/empty; deviceId is preserved so
     // the row can be associated with the same tracker. accuracyM trailing
@@ -786,21 +795,21 @@ void SessionStore::appendEvent(uint64_t timestampMsFull,
     int len = snprintf(line, sizeof(line), "%llu,,,,,%s,,,,,%s,\n",
                        (unsigned long long)timestampMsFull,
                        deviceId.c_str(), eventTag);
-    if (len <= 0 || (size_t)len >= sizeof(line)) { log_e("invalid CSV row length"); return; }
+    if (len <= 0 || (size_t)len >= sizeof(line)) { log_e("invalid CSV row length"); STORE_REJECT(); return; }
 
     String path = pathFor(activeId_);
     if (backend_ == Backend::SdFat) {
         FsFile f = gSdFat.open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND);
-        if (!f) { log_w("appendEvent: open failed"); return; }
-        if (f.write((const uint8_t*)line, (size_t)len) != (size_t)len) { log_e("short write"); f.close(); return; }
+        if (!f) { log_w("appendEvent: open failed"); STORE_REJECT(); return; }
+        if (f.write((const uint8_t*)line, (size_t)len) != (size_t)len) { log_e("short write"); f.close(); STORE_REJECT(); return; }
         f.close();
     } else if (fs_) {
         File f = fs_->open(path, "a");
-        if (!f) { log_w("appendEvent: open failed"); return; }
-        if (f.print(line) != (size_t)len) { log_e("short write"); f.close(); return; }
+        if (!f) { log_w("appendEvent: open failed"); STORE_REJECT(); return; }
+        if (f.print(line) != (size_t)len) { log_e("short write"); f.close(); STORE_REJECT(); return; }
         f.close();
     } else {
-        return;
+        STORE_REJECT(); return;
     }
     usedCache_ += (size_t)len;   // disk-reserve gate (v2.4)
     ++sampleCount_;
@@ -808,6 +817,7 @@ void SessionStore::appendEvent(uint64_t timestampMsFull,
     Serial.printf("[EVT] %s ts=%llu day=%s\n",
                   eventTag, (unsigned long long)timestampMsFull, activeId_.c_str());
 }
+#undef STORE_REJECT
 
 // =============================================================================
 // Public: storage stats

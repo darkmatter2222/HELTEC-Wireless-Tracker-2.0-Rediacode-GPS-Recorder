@@ -4,10 +4,10 @@
 
 # Heltec Wireless Tracker 2.0 — RadiaCode GPS Field Logger & Personal Radiation Data Platform
 
-> **3.0-rc1 · hardware qualification pending** — Read the [V3 qualification and handoff](docs/QUALIFICATION.md) before flashing. Back up sessions and deploy the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
+> **3.0-rc2 · hardware qualification pending** · [Trace a failure](docs/TRACING.md) — Read the [V3 qualification and handoff](docs/QUALIFICATION.md) before flashing. Back up sessions and deploy the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
 
 
-[![Firmware](https://img.shields.io/badge/firmware-v3.0--rc1-brightgreen?logo=cplusplus&logoColor=white)](src/config.h)
+[![Firmware](https://img.shields.io/badge/firmware-v3.0--rc2-brightgreen?logo=cplusplus&logoColor=white)](src/config.h)
 [![Platform](https://img.shields.io/badge/ESP32--S3-blue?logo=espressif&logoColor=white)](https://www.espressif.com/en/products/socs/esp32-s3)
 [![PlatformIO](https://img.shields.io/badge/PlatformIO-build-orange?logo=platformio&logoColor=white)](https://platformio.org/)
 [![RadiaCode](https://img.shields.io/badge/RadiaCode-RC--102%20%7C%20RC--110-purple?logo=bluetooth&logoColor=white)](https://radiacode.com)

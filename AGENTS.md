@@ -1,6 +1,6 @@
 # Heltec Tracker — Agent Operating Instructions
 
-> **3.0-rc1 · hardware qualification pending** — Read the [V3 qualification and handoff](docs/QUALIFICATION.md) before flashing. Back up sessions and deploy the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
+> **3.0-rc2 · hardware qualification pending** · [Trace a failure](docs/TRACING.md) — Read the [V3 qualification and handoff](docs/QUALIFICATION.md) before flashing. Back up sessions and deploy the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
 
 
 Full technical reference for AI agents working in this repo.

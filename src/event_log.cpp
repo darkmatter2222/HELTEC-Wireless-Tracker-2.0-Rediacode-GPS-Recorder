@@ -1,6 +1,10 @@
 #include "event_log.h"
 
 #include <LittleFS.h>
+#include <atomic>
+#include <esp_ota_ops.h>
+#include <time.h>
+#include "config.h"
 #include <esp_system.h>
 #include <esp_attr.h>
 #include <rom/rtc.h>
@@ -15,6 +19,17 @@ constexpr const char* kLogOldPath = "/system.log.old";
 constexpr size_t      kLogMaxBytes = 12 * 1024;   // roll over at ~12 KB
 
 bool g_ready = false;
+uint32_t boot;
+char elfId[17];
+std::atomic<uint32_t> seq{0}, drops{0}, clips{0};
+RTC_NOINIT_ATTR uint32_t rtcBoot, rtcCycle, rtcRequest;
+struct Entry { char text[384]; };
+QueueHandle_t records;
+SemaphoreHandle_t logMutex;
+struct Guard {
+    bool locked = logMutex && xSemaphoreTake(logMutex, pdMS_TO_TICKS(500)) == pdTRUE;
+    ~Guard() { if (locked) xSemaphoreGive(logMutex); }
+};
 bool g_lastResetWasCrash = false;  // set in beginBoot(); read by main.cpp
 
 // RTC slow memory survives software resets, brown-outs, and watchdog
@@ -26,7 +41,7 @@ RTC_NOINIT_ATTR uint32_t g_rtcWifiFlag;  // 1 if Wi-Fi cycle was in-flight
 RTC_NOINIT_ATTR uint32_t g_ackBytes, g_fileBytes;
 RTC_NOINIT_ATTR char     g_rtcPhase[16]; // last marked phase tag
 
-constexpr uint32_t kMagic = 0x544B5252;  // 'TKRR'
+constexpr uint32_t kMagic = 0x544B5253;  // 'TKRR'
 
 const char* resetReasonName(esp_reset_reason_t rr) {
     switch (rr) {
@@ -45,25 +60,38 @@ const char* resetReasonName(esp_reset_reason_t rr) {
 }
 
 // Roll /system.log -> /system.log.old when oversize. Keeps storage bounded.
-void maybeRoll() {
-    if (!LittleFS.exists(kLogPath)) return;
-    File f = LittleFS.open(kLogPath, FILE_READ);
-    if (!f) return;
-    size_t sz = f.size();
+bool appendLineRaw(const char* line) {
+    Guard guard;
+    if (!guard.locked) return false;
+    const size_t n = strlen(line);
+    if (LittleFS.exists(kLogPath)) {
+        File old = LittleFS.open(kLogPath, FILE_READ);
+        if (!old) return false;
+        const size_t size = old.size();
+        old.close();
+        if (size + n + 1 > kLogMaxBytes) {
+            if (LittleFS.exists(kLogOldPath) && !LittleFS.remove(kLogOldPath)) return false;
+            if (!LittleFS.rename(kLogPath, kLogOldPath)) return false;
+        }
+    }
+    const size_t total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
+    if (total <= used + 65536 + n) return false;
+    File f = LittleFS.open(kLogPath, FILE_APPEND);
+    if (!f) return false;
+    const bool ok = f.print(line) == n && f.print('\n') == 1;
     f.close();
-    if (sz < kLogMaxBytes) return;
-    if (LittleFS.exists(kLogOldPath)) LittleFS.remove(kLogOldPath);
-    LittleFS.rename(kLogPath, kLogOldPath);
+    return ok;
 }
 
-void appendLineRaw(const String& line) {
-    if (!g_ready) return;
-    maybeRoll();
-    File f = LittleFS.open(kLogPath, FILE_APPEND);
-    if (!f) return;
-    if (f.print(line) != line.length() || f.print('\n') != 1)
-        Serial.println("[LOG] short write");
-    f.close();
+void journal(void*) {
+    Entry entry;
+    for (;;) {
+        if (xQueueReceive(records, &entry, portMAX_DELAY) != pdTRUE) continue;
+        if (!appendLineRaw(entry.text)) {
+            ++drops;
+            Serial.printf("[LOG] persist_failed %s\n", entry.text);
+        }
+    }
 }
 
 } // namespace
@@ -84,7 +112,14 @@ void beginBoot(bool writable) {
     // suddenly returned "no permits for creation" and the nimble_host task
     // stack-canary'd while error-handling the SessionStore append failure).
     // We trust the caller to have invoked gStore.begin() first.
-    g_ready = writable;
+    boot = esp_random();
+    if (writable) {
+        logMutex = xSemaphoreCreateMutex();
+        records = xQueueCreate(12, sizeof(Entry));
+        g_ready = logMutex && records &&
+                  xTaskCreate(journal, "journal", 4608, nullptr, 1, nullptr) == pdPASS;
+    }
+    if (!g_ready) Serial.println("[LOG] journal unavailable");
 
     const esp_reset_reason_t rr = esp_reset_reason();
     const char* rname = resetReasonName(rr);
@@ -130,15 +165,21 @@ void beginBoot(bool writable) {
     const float vbat = trackerLastVbat();
     int vbatMv = (vbat > 0.0f) ? (int)(vbat * 1000.0f + 0.5f) : -1;
 
-    char buf[240];
+    const auto* elf = esp_ota_get_app_description()->app_elf_sha256;
+    for (int i=0; i<8; ++i) snprintf(elfId+i*2, 3, "%02x", elf[i]);
+    char buf[384];
     snprintf(buf, sizeof(buf),
-             "%u,%u,BOOT,%s,raw0=%d,raw1=%d,vbatMv=%d,lastUptimeMs=%u,wifiInFlight=%u,lastPhase=%s,ack=%u/%u",
+             "%u,%u,BOOT,%s,raw0=%d,raw1=%d,vbatMv=%d,lastUptimeMs=%u,wifiInFlight=%u,lastPhase=%s,ack=%u/%u,boot=%08x fw=%s elf=%s previous=%08x-%08x-%08x",
              (unsigned)millis(), (unsigned)millis(), rname,
              rawRr0, rawRr1,
              vbatMv, (unsigned)lastUptime, (unsigned)wifiInFlight,
              lastPhase[0] ? lastPhase : "NONE",
-             (unsigned)(wifiInFlight ? g_ackBytes : 0), (unsigned)(wifiInFlight ? g_fileBytes : 0));
-    appendLineRaw(String(buf));
+             (unsigned)(wifiInFlight ? g_ackBytes : 0), (unsigned)(wifiInFlight ? g_fileBytes : 0),
+             (unsigned)boot, cfg::FW_VERSION, elfId, magicValid ? (unsigned)rtcBoot : 0,
+             wifiInFlight ? (unsigned)rtcCycle : 0, wifiInFlight ? (unsigned)rtcRequest : 0);
+    rtcBoot = boot;
+    rtcCycle = rtcRequest = 0;
+    if (g_ready && !appendLineRaw(buf)) ++drops;
 
     // Also print to serial so anyone tailing sees it immediately.
     Serial.printf("[LOG] %s\n", buf);
@@ -157,28 +198,44 @@ void markPhase(const char* phase) {
     g_rtcMagic = kMagic;
 }
 
-void appendEvent(const char* tag, const char* msg) {
-    if (!g_ready) return;
-    char clean[120];
-    // Sanitize: commas and newlines break the CSV format.
-    size_t i = 0;
-    if (msg) {
-        for (; msg[i] && i < sizeof(clean) - 1; ++i) {
-            char c = msg[i];
-            if (c == ',' || c == '\n' || c == '\r') c = ' ';
-            clean[i] = c;
-        }
+uint32_t bootId() { return boot; }
+const char* buildId() { return elfId; }
+uint32_t lost() { return drops.load(); }
+uint32_t truncated() { return clips.load(); }
+void markRequest(uint32_t cycle, uint32_t request) {
+    rtcCycle = cycle;
+    rtcRequest = request;
+    g_rtcUptimeMs = millis();
+}
+
+void record(const char* tag, const char* path, int line, const char* fn,
+            const char* fmt, ...) {
+    if (!g_ready) { ++drops; return; }
+    const char* base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    const char* win = strrchr(base, '\\');
+    if (win) base = win + 1;
+    Entry e{};
+    const time_t epoch = time(nullptr);
+    const uint32_t now = millis();
+    const int n = snprintf(e.text, sizeof(e.text),
+        "%u,%u,%s,vbatMv=%d,boot=%08x seq=%u utc=%lld at=%s:%d:%s ",
+        (unsigned)now, (unsigned)now, tag, (int)(trackerLastVbat()*1000),
+        (unsigned)boot, (unsigned)++seq, epoch >= 1700000000 ? (long long)epoch : 0LL,
+        base, line, fn);
+    if (n < 0 || size_t(n) >= sizeof(e.text)) { ++drops; return; }
+    va_list ap;
+    va_start(ap, fmt);
+    int len = vsnprintf(e.text+n, sizeof(e.text)-n, fmt, ap);
+    va_end(ap);
+    if (len < 0) { ++drops; return; }
+    if (size_t(len) >= sizeof(e.text)-n) {
+        ++clips;
+        strcpy(e.text+sizeof(e.text)-sizeof(" clipped=1"), " clipped=1");
     }
-    clean[i] = '\0';
-    char line[180];
-    int vbatMv = -1;
-    float v = trackerLastVbat();
-    if (v > 0.0f) vbatMv = (int)(v * 1000.0f + 0.5f);
-    snprintf(line, sizeof(line),
-             "%u,%u,%s,vbatMv=%d,%s",
-             (unsigned)millis(), (unsigned)millis(),
-             tag ? tag : "EVT", vbatMv, clean);
-    appendLineRaw(String(line));
+    for (char* c=e.text+n; *c; ++c)
+        if (*c == ',' || (unsigned char)*c < 32) *c = ' ';
+    if (xQueueSend(records, &e, 0) != pdTRUE) ++drops;
 }
 
 void markUpload(size_t ack, size_t total) {
@@ -202,6 +259,11 @@ size_t dump(Stream& out) {
         out.println("[LOG] event log not ready");
         return 0;
     }
+    Guard guard;
+    if (!guard.locked) { out.println("[LOG] busy"); return 0; }
+    out.printf("[LOG] boot=%08x dropped=%u clipped=%u queued=%u\n",
+               (unsigned)boot, (unsigned)lost(), (unsigned)truncated(),
+               (unsigned)uxQueueMessagesWaiting(records));
     size_t total = 0;
     if (LittleFS.exists(kLogOldPath)) {
         File f = LittleFS.open(kLogOldPath, FILE_READ);
@@ -234,8 +296,14 @@ size_t dump(Stream& out) {
 }
 
 void clear() {
-    if (LittleFS.exists(kLogPath))    LittleFS.remove(kLogPath);
-    if (LittleFS.exists(kLogOldPath)) LittleFS.remove(kLogOldPath);
+    if (!g_ready) { Serial.println("[LOG] unavailable"); return; }
+    Guard guard;
+    if (!guard.locked) { Serial.println("[LOG] busy"); return; }
+    if ((LittleFS.exists(kLogPath) && !LittleFS.remove(kLogPath)) ||
+        (LittleFS.exists(kLogOldPath) && !LittleFS.remove(kLogOldPath))) {
+        Serial.println("[LOG] clear failed");
+        return;
+    }
     Serial.println("[LOG] cleared");
 }
 

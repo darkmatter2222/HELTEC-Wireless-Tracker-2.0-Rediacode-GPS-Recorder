@@ -106,7 +106,9 @@ private:
     volatile size_t queued_ = 0;
     volatile size_t ackBytes_ = 0, fileBytes_ = 0;
     const char* volatile result_ = "idle";
-    bool reportFailure(const char* reason);
+    uint32_t cycle_ = 0, request_ = 0;
+    char trace_[32] = {};
+    bool reportFailure(const char* reason, int source);
 public:
     uint8_t disconnectReason() const;
     size_t queued() const { return queued_; }

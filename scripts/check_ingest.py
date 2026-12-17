@@ -34,6 +34,56 @@ class Ingest(unittest.TestCase):
         self.assertEqual(r.headers.get('X-Tracker-Receipt'),sha(data) if code==200 else None)
         return r.json()
 
+    def traced(self, rid, data=ROW):
+        return self.client.post('/ingest/csv',content=data,headers={
+            'X-Session-Id':'2023-11-14','X-Tracker-Id':'esp32-test','X-Firmware':'3.0-rc2',
+            'X-Request-ID':rid,'X-Tracker-Offset':'8192','X-Tracker-SHA256':sha(data)})
+
+    def test_trace_history(self):
+        rid = '01020304-00000001-00000002'
+        logging.disable(logging.NOTSET)
+        with self.assertLogs(api.log,level='INFO') as events:
+            response = self.traced(rid)
+        self.assertEqual(response.headers['X-Request-ID'],rid)
+        stored = api.app.state.uploads.find_one({'requestId':rid})
+        self.assertEqual(stored['offsetBytes'],8192)
+        self.assertTrue(all('trace='+rid in line for line in events.output))
+        log = ' '.join(events.output)
+        self.assertIn('ingest_committed',log)
+        self.assertIn('at=tracker_ingest_api.py:',log)
+        self.assertIn('status=200',log)
+        self.assertNotIn('34.0000000',log)
+
+    def test_trace_validation_and_fallback(self):
+        logging.disable(logging.NOTSET)
+        with self.assertLogs(api.log,level='INFO') as events:
+            r = self.traced('malformed id',ROW[:-1])
+        self.assertEqual(r.status_code,422)
+        self.assertRegex(r.headers['X-Request-ID'],r'^[a-f0-9]{32}$')
+        log=' '.join(events.output)
+        self.assertIn('stage=validate',log)
+        self.assertIn('_checked_chunk',log)
+        self.assertNotIn('malformed id',log)
+        self.assertNotEqual(self.client.get('/missing').headers['X-Request-ID'],r.headers['X-Request-ID'])
+
+    def test_metadata_error_trace(self):
+        logging.disable(logging.NOTSET)
+        with self.assertLogs(api.log,level='INFO') as events, patch.object(
+                api.app.state.sessions,'update_one',side_effect=RuntimeError('private-data')):
+            r=self.traced('abcd1234-0000000a-00000001')
+        self.assertEqual(r.status_code,500)
+        self.assertIn('stage=metadata cause=RuntimeError',' '.join(events.output))
+        self.assertNotIn('private-data',r.text+' '.join(events.output))
+        self.assertNotIn('X-Tracker-Receipt',r.headers)
+
+    def test_concurrent_traces(self):
+        from concurrent.futures import ThreadPoolExecutor
+        ids=[f'abcdaaaa-00000001-{i:08x}' for i in range(20)]
+        def request(rid):
+            return self.client.get('/missing',headers={'X-Request-ID':rid}).headers['X-Request-ID']
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            self.assertEqual(list(pool.map(request,ids)),ids)
+
     def test_retry_after_lost_response(self):
         self.assertEqual(self.post(HEADER+ROW)['inserted'],1)
         self.assertEqual(self.post(HEADER+ROW)['duplicates'],1)

@@ -2,28 +2,9 @@
 #include <Arduino.h>
 
 // =============================================================================
-// Persistent event log to LittleFS.
-//
-// Used to diagnose silent reboots in the field (brown-out, panic, watchdog).
-// On every boot we append a single CSV line to /system.log capturing:
-//
-//   epochMs,bootMs,resetReason,vbatMv,lastUptimeMs,wifiInFlight,extraInfo
-//
-// Where:
-//   epochMs        = millis() since boot when the line is written (no UTC
-//                    yet at the moment of writing on first boot)
-//   bootMs         = millis() at time of write (same field for forensic value)
-//   resetReason    = esp_reset_reason() short name (POWERON, BROWNOUT, etc.)
-//   vbatMv         = current battery voltage in millivolts (-1 if not sampled)
-//   lastUptimeMs   = uptime in ms of the previous boot cycle (from RTC mem)
-//   wifiInFlight   = "1" if the previous boot died while connectWifi()/HTTP
-//                    was running (set in RTC memory before begin(), cleared
-//                    after disconnect)
-//   extraInfo      = optional free-form note
-//
-// The file is bounded (rolled to /system.log.old when it crosses ~12 KB) so
-// LittleFS does not fill up over time.
-// =============================================================================
+// Bounded forensic journal. See docs/TRACING.md for the field contract.
+// Capture call sites rather than the logging helper's own location.
+#define TRACK_EVENT(tag, ...) event_log::record(tag, __FILE__, __LINE__, __func__, __VA_ARGS__)
 
 namespace event_log {
 
@@ -32,10 +13,13 @@ namespace event_log {
 // Safe to call even if LittleFS isn't ready - logs are then suppressed.
 void beginBoot(bool writable);
 
-// Append an arbitrary one-line event. The line is auto-timestamped with
-// millis(). The message MUST NOT contain commas or newlines (they will be
-// replaced with spaces).
-void appendEvent(const char* tag, const char* msg);
+void record(const char* tag, const char* path, int line, const char* fn,
+            const char* fmt, ...) __attribute__((format(printf,5,6)));
+uint32_t bootId();
+const char* buildId();
+uint32_t lost();
+uint32_t truncated();
+void markRequest(uint32_t cycle, uint32_t request);
 
 // RTC-memory markers. wifi_uploader uses these so a brown-out *during* the
 // connect attempt can be attributed correctly on the next boot.
