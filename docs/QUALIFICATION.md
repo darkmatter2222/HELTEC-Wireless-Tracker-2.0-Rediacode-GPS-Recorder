@@ -1,11 +1,17 @@
-# Tracker V2 · 3.0-rc3 qualification
+# Tracker V2 · 3.0-rc4 qualification
 
-> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](CAR_DEPLOY.md). Stay on this branch for rc3. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Deploy the API first. Use the non-destructive car monitor for the field unit.
+> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](CAR_DEPLOY.md). Stay on this branch for rc4. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Verify the existing file-v1 API first. RC4 needs no service change. Use the non-destructive car monitor for the field unit.
 
 
 Read [Trace a failure](TRACING.md) before a field run. The runner keeps private ELF symbols in its ignored output directory. Never upload that directory publicly. Install Node 20+ for the optional viewer trace checks.
 
 Continue on `feature/lock-resilient-uploader`. Keep it unmerged until the physical checks below have evidence. Record the commit, board revision, RadiaCode model, build configuration without secrets, test counts and any skipped checks. Host success alone cannot approve a field recorder.
+
+## RC4 display and input
+
+V2 uses HSPI at 16 MHz on the existing pins. The loop composes into a free packed frame. A separate task sends changed regions in eight-row bands and retains the last completed image for comparison. Three fixed images and a transfer buffer cost about 22 KB. Inspect minimum heap and largest allocation during TLS uploads. V1.2 keeps software SPI and is outside V2 qualification.
+
+A synthetic press tests queue dispatch through the last blocking SPI write. The runner waits up to five seconds to classify a missing dispatch or display completion. A late frame still fails the 100 ms limit. Require one completed transfer on the correct screen per tap, no lost events, poll at most 30 ms including startup and dispatch at most 100 ms. Check the physical panel separately. SPI completion cannot verify visible pixels or switch contacts.
 
 ## File protocol
 
@@ -22,14 +28,14 @@ python -m pip install -r scripts/requirements-qualify.txt
 python scripts/qualify.py --trials 100000
 ```
 
-This runs 234 native checks across 16 suites, including the production transfer loop with simulated short reads, dropped responses, retries and malformed tails. It simulates 10,000 press sequences. A separate 3,600-row hour of synthetic observations stops on POST 19 and resumes. FastAPI receives the resulting blocks through TestClient with a duplicate delivery and an in-memory MongoDB substitute. Twenty-three API checks include the existing smoke scripts in isolation. Eight serial and download checks include 1,000 injected taps on a simulated target. Finally it builds the Heltec V2 firmware. A missing `src/secrets.h` triggers an isolated build using unreachable test endpoints.
+This runs 238 native checks across 17 suites, including the production transfer loop with simulated short reads, dropped responses, retries and malformed tails. It simulates 10,000 press sequences. A separate 3,600-row hour of synthetic observations stops on POST 19 and resumes. FastAPI receives the resulting blocks through TestClient with a duplicate delivery and an in-memory MongoDB substitute. Twenty-three API checks include the existing smoke scripts in isolation. Fourteen serial and download checks include 1,000 injected taps on a simulated target. Finally it builds the Heltec V2 firmware. A missing `src/secrets.h` triggers an isolated build using unreachable test endpoints.
 
 Each run writes `qualification/<timestamp>/summary.json`. Capture console output separately for compiler and assertion details. A nonzero exit or missing summary is a failed or incomplete run. `HOST ONLY` leaves hardware unqualified. Never share secrets, raw coordinates or unredacted dumps.
 
 ## Before updating a field unit
 
 1. Keep the old device powered outside known Wi-Fi coverage. Export its files with `python scripts/download_sessions.py --port COM3 --no-wipe`. Check the export against the device listing, file sizes and final rows. Keep an independent copy. Stop if any file is missing or truncated. Avoid erasing flash, formatting LittleFS or changing partitions.
-2. Deploy this branch's ingest API first to a staging service. Confirm both LAN and hotspot routes point to the same dataset. A retry may resume on a different route. Verify the proxy forwards `X-Tracker-SHA256` and returns `X-Tracker-Receipt` unchanged. Require a 200 and matching body digest for each POST. An older API may ingest rows while leaving the tracker waiting for a receipt. Older firmware can still use the legacy API behavior.
+2. Verify the existing file-v1 service with the runbook preflight. Confirm both LAN and hotspot routes point to the same dataset. A retry may resume on a different route. Verify the proxy forwards `X-Tracker-SHA256` and returns `X-Tracker-Receipt` unchanged. Require a 200 and matching body digest for each POST. An older API may ingest rows while leaving the tracker waiting for a receipt. Older firmware can still use the legacy API behavior.
 3. Copy `src/secrets.h.example` to the ignored `src/secrets.h` only if absent. Configure each SSID with its own reachable URL. Use a 2.4 GHz hotspot and HTTPS for remote uploads. Check authentication, DNS, certificate chain and time via GNSS or SNTP. Default roots are ISRG X1/X2. Override `TRACKER_TRUST_ROOTS` for another issuer. Plain HTTP on the home profile exposes location data and allows forged receipts. Prefer HTTPS there too.
 4. Use a backed-up V2 bench unit. A blank or damaged filesystem needs separate commissioning or recovery. The recorder should never format it automatically. Select the correct named port. To install this build explicitly, add `--flash` to the first connected command below. Without that option the target must already run the matching firmware version. Verify the actual build separately because version strings can be reused.
 

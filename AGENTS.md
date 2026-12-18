@@ -1,7 +1,9 @@
 # Heltec Tracker — Agent Operating Instructions
 
-> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](docs/CAR_DEPLOY.md). Stay on this branch for rc3. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Deploy the API first. Use the non-destructive car monitor for the field unit.
+> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](docs/CAR_DEPLOY.md). Stay on this branch for rc4. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Verify the existing file-v1 API first. RC4 needs no service change. Use the non-destructive car monitor for the field unit.
 
+
+> **3.0-rc4 · hardware pending** · Use the car runbook above. Retain the RC3 baseline and keep all raw evidence private. Confirm display transfers, physical navigation, unattended home and phone delivery, interrupted transfer recovery and extended operation before any car release.
 
 > **3.0-rc3 · bench qualification 2026-12-17: PARTIAL PASS** · Report: `qualification/final-20261217/REPORT.md` (force-added — `/qualification/` is gitignored; evidence dirs and console logs stay local). Phase 6 (movement + hotspot) and the remote DuckDNS preflight are PENDING; **do not deploy to the car** until the latency finding (pollMax 59-64 ms > 30 ms gate, dispatchMax 106-212 ms > 100 ms gate; root cause = software bit-bang SPI full redraw in `src/ui.cpp`) is dispositioned. [Trace a failure](docs/TRACING.md) — Read the [V3 qualification and handoff](docs/QUALIFICATION.md) before flashing. Back up sessions and deploy the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
 
@@ -51,7 +53,7 @@ Commit types: `feat`, `fix`, `refactor`, `docs`, `chore`.
 
 **Never commit with a failing or ERRORED suite.** The gate is:
 
-1. `pio test -e native` → `234 test cases: 234 succeeded`
+1. `pio test -e native` → `238 test cases: 238 succeeded`
 2. `pio run -e heltec_tracker_v2` → SUCCESS (if any `src/` file changed)
 3. `pio run -e heltec_tracker_v2 -t upload --upload-port COM3`
 4. `python scripts\test_device.py --port COM3` → 0 failed (51 records)
@@ -976,7 +978,7 @@ green and the docs carry the current totals.
 
 | # | Command | Expected |
 |---|---------|----------|
-| 1 | `pio test -e native` (with the `gcc`/`g++`/`ar` wrapper dir on `PATH`) | `234 test cases: 234 succeeded` across 16 suites |
+| 1 | `pio test -e native` (with the `gcc`/`g++`/`ar` wrapper dir on `PATH`) | `238 test cases: 238 succeeded` across 17 suites |
 | 2 | `pio run -e heltec_tracker_v2` (only if any `src/` file changed) | `SUCCESS`, RAM ≈ 16.9 %, Flash ≈ 60.5 % |
 | 3 | `pio run -e heltec_tracker_v2 -t upload --upload-port COM3` | `Hard resetting via RTS pin...` |
 | 4 | `python scripts\test_device.py --port COM3` | **0 failed** out of 51 records (skips are legitimate idle states, failures are not) |
@@ -1038,6 +1040,7 @@ Sixteen test suites live under `test/`:
 
 | Suite                    | Tests | What it validates |
 |--------------------------|-------|-------------------|
+| `test_display_native` | 4 | Clipping, dirty regions, erasure and 1,000 reconstructed frames |
 | `test_delivery_native` | 14 | Chunk boundaries, resume, receipts, retries, input timing, dose checkpoints and API fixture |
 | `test_line_count_native`         | 10    | Buffered newline-count algorithm (the O(1) fix from v0.3.4) |
 | `test_battery_native`            | 11    | LiPo voltage-to-percent interpolation table |
@@ -1083,7 +1086,7 @@ Then run all sixteen host-side suites:
 
 ```powershell
 pio test -e native
-# Expected: 234 test cases: 234 succeeded
+# Expected: 238 test cases: 238 succeeded
 ```
 
 **Gotcha**: the `$env:PATH` edit and `pio test` must be in the **same** shell

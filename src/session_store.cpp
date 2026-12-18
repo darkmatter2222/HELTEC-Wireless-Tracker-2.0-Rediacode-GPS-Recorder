@@ -332,6 +332,7 @@ bool SessionStore::begin() {
         return false;
     }
     fs_ = &LittleFS;
+    lfsCapacity_ = LittleFS.totalBytes(); // Fixed until remount. No FS lock on UI refresh.
     backend_ = Backend::LittleFs;
     refreshUsedCache_();
     // Leave room for filesystem metadata. At critical capacity even an
@@ -851,7 +852,7 @@ void SessionStore::appendEvent(uint64_t timestampMsFull,
 size_t SessionStore::totalBytes() const {
     if (backend_ == Backend::Sd)       return (size_t)std::min<uint64_t>(SD.totalBytes(),       SIZE_MAX);
     if (backend_ == Backend::SdFat)    return (size_t)std::min<uint64_t>(cardSizeMb_ * 1024ULL * 1024ULL, SIZE_MAX);
-    if (backend_ == Backend::LittleFs) return LittleFS.totalBytes();
+    if (backend_ == Backend::LittleFs) return lfsCapacity_;
     return 0;
 }
 

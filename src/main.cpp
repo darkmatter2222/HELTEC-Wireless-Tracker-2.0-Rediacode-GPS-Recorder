@@ -75,6 +75,8 @@ struct RadioCommand { char kind; uint32_t arg; char value[65]; };
 QueueHandle_t measurements, peers, presses, commands;
 std::atomic<uint32_t> missedButtons{0}, droppedReadings{0}, worstPollMs{0};
 std::atomic<bool> scanPending{false};
+std::atomic<bool> setupDone{false};
+std::atomic<uint32_t> setupPollMs{0}, runPollMs{0};
 uint32_t maxDispatchMs = 0, dispatched = 0;
 Peer currentPeer{};
 bool inputWorker = false;
@@ -118,6 +120,8 @@ static void captureInput(void*) {
     for (;;) {
         const uint32_t now = millis();
         if (now - previous > worstPollMs.load()) worstPollMs = now - previous;
+        auto& peak = setupDone.load() ? runPollMs : setupPollMs;
+        if (now - previous > peak.load()) peak = now - previous;
         previous = now;
         const Press press{gButton.poll(), now};
         if (press.event != Button::NONE && xQueueSend(presses, &press, 0) != pdTRUE)
@@ -186,26 +190,11 @@ static const struct { float v; int pct; } kLipoTable[] = {
 };
 static int kLipoTableLen = (int)(sizeof(kLipoTable) / sizeof(kLipoTable[0]));
 
-// Last measured VBAT voltage. Updated by readBatteryPercent() each call;
-// queried by wifi_uploader to skip Wi-Fi when the battery is too weak to
-// safely run the PA (which spikes 200-400 mA during scan/associate).
-static volatile float g_lastVbat = -1.0f;
-float trackerLastVbat() { return g_lastVbat; }
+// The uploader reads the last complete measurement, never a partial sum.
+static std::atomic<float> g_lastVbat{-1.0f};
+float trackerLastVbat() { return g_lastVbat.load(); }
 
-static int readBatteryPercent() {
-    digitalWrite(cfg::VBAT_EN_PIN, HIGH);    // enable divider
-    delay(10);                               // let the RC settle
-
-    // Use analogReadMilliVolts() which applies the ESP32-S3 factory eFuse ADC
-    // calibration curve — much more accurate than raw * 3.3 / 4095.
-    // Average 4 readings to reduce noise.
-    uint32_t sumMv = 0;
-    for (int i = 0; i < 4; i++) {
-        sumMv += analogReadMilliVolts(cfg::VBAT_ADC_PIN);
-        if (i < 3) delay(2);
-    }
-    digitalWrite(cfg::VBAT_EN_PIN, LOW);     // disable to save power
-
+static int batteryPercent(uint32_t sumMv) {
     // Reconstruct battery voltage (V), compensating for the resistor divider.
     const float volts = (sumMv / 4.0f / 1000.0f) * cfg::VBAT_DIV_MULT;
     g_lastVbat = volts;
@@ -225,6 +214,28 @@ static int readBatteryPercent() {
         }
     }
     return 0;
+}
+
+// Let the divider settle and space four calibrated reads across loop turns.
+// Only setup waits for the first complete sample before enabling the radio.
+static bool sampleBattery(uint32_t now) {
+    static bool active = false;
+    static uint32_t last = 0, sum = 0, samples = 0;
+    if (!active) {
+        digitalWrite(cfg::VBAT_EN_PIN, HIGH);
+        active = true;
+        samples = sum = 0;
+        last = now;
+        return false;
+    }
+    if (now - last < (samples ? 2u : 10u)) return false;
+    sum += analogReadMilliVolts(cfg::VBAT_ADC_PIN);
+    last = now;
+    if (++samples < 4) return false;
+    digitalWrite(cfg::VBAT_EN_PIN, LOW);
+    active = false;
+    gUi.setBatteryPercent(batteryPercent(sum));
+    return true;
 }
 
 static void enablePeripherals() {
@@ -305,7 +316,7 @@ void setup() {
     peers = xQueueCreate(1, sizeof(Peer));
     commands = xQueueCreate(8, sizeof(RadioCommand));
     inputWorker = presses && xTaskCreatePinnedToCore(captureInput, "input", 2048,
-                                                     nullptr, 3, nullptr, 1) == pdPASS;
+                                                     nullptr, 6, nullptr, 1) == pdPASS;
     if (!inputWorker) Serial.println("[UI] input task unavailable, fallback polling");
     gUi.begin();
     gGps.begin();
@@ -333,7 +344,7 @@ void setup() {
     // memory markers from the previous boot, appends a BOOT record (incl.
     // reset reason + wifiInFlight flag) so we can diagnose battery
     // brown-outs that happen while the user isn't watching serial.
-    readBatteryPercent();
+    while (!sampleBattery(millis())) delay(1);
     event_log::beginBoot(gStore.canLog());
 
     // Reload the cumulative trip dose from NVS so crashes don't wipe the
@@ -379,6 +390,7 @@ void setup() {
                                 nullptr, 1) != pdPASS)
         Serial.println("[BLE] FATAL worker unavailable");
 
+    setupDone = true;
     Serial.println("Setup complete");
 }
 
@@ -493,14 +505,18 @@ static void handleSerialCommand(const String& line) {
         return;
     }
     if (upper == "DIAG") {
-        Serial.printf("[DIAG] fw=%s uptime=%u screen=%u input=%d events=%u lost=%u pollMax=%u dispatchMax=%u sampleDrops=%u diskDrops=%u recovery=%d stage=%s ack=%u total=%u http=%d uploaded=%u failed=%u storage=%d enabled=%d pending=%u samples=%u net=%u reason=%u gate=%d mv=%d heap=%u boot=%08x elf=%s journal=%d logLost=%u clipped=%u known=%d clean=%u cleanNet=%u review=%u retained=%u rate=%u fix=%d ble=%d recorded=%u minHeap=%u largest=%u\n",
+        const auto m = gUi.metrics();
+        const auto f = gWifi.failures();
+        Serial.printf("[DIAG] fw=%s uptime=%u screen=%u input=%d events=%u lost=%u pollMax=%u dispatchMax=%u sampleDrops=%u diskDrops=%u recovery=%d stage=%s ack=%u total=%u http=%d uploaded=%u failed=%u storage=%d enabled=%d pending=%u samples=%u net=%u reason=%u gate=%d mv=%d heap=%u boot=%08x elf=%s journal=%d logLost=%u clipped=%u known=%d clean=%u cleanNet=%u review=%u retained=%u rate=%u fix=%d ble=%d recorded=%u minHeap=%u largest=%u "
+                      "display=%d painted=%u paintScreen=%u paintMs=%u paintMax=%u composeUs=%u waitUs=%u spiUs=%u pixels=%u bootPoll=%u runPoll=%u "
+                      "assocFail=%u fileFail=%u removeFail=%u failAt=%u failCycle=%u failHttp=%d failStage=%s failTrace=%s\n",
                       cfg::FW_VERSION, (unsigned)millis(), (unsigned)gUi.screen(), (int)inputWorker,
                       (unsigned)dispatched, (unsigned)missedButtons.load(),
                       (unsigned)worstPollMs.load(), (unsigned)maxDispatchMs,
                       (unsigned)(droppedReadings.load() + writeLoss.load()), (unsigned)gStore.droppedByDiskFull(),
                       (int)gStore.recoveryOnly(), gWifi.result(), (unsigned)gWifi.ackBytes(),
                       (unsigned)gWifi.fileBytes(), gWifi.lastHttpStatus(),
-                      (unsigned)gWifi.uploadedCount(), (unsigned)gWifi.failedCount(),
+                      (unsigned)gWifi.uploadedCount(), f.count(),
                       (int)(writes != nullptr), (int)gWifi.enabled(), (unsigned)gWifi.queued(),
                       (unsigned)gStore.sampleCount(), (unsigned)gWifi.activeNet(),
                       (unsigned)gWifi.disconnectReason(), (int)gWifi.vbatGateOpen(),
@@ -510,7 +526,10 @@ static void handleSerialCommand(const String& line) {
                       (unsigned)gWifi.cleanNet(), (unsigned)gWifi.reviews(), (unsigned)gWifi.deferredCount(),
                       (unsigned)gWifi.rate(), (int)gGps.hasFix(), (int)currentPeer.state,
                       (unsigned)gStore.lifetimeSamples(), (unsigned)ESP.getMinFreeHeap(),
-                      (unsigned)ESP.getMaxAllocHeap());
+                      (unsigned)ESP.getMaxAllocHeap(), int(gUi.asynchronous()), m.painted, m.screen,
+                      m.ms, m.worst, m.compose, m.wait, m.transfer, m.pixels,
+                      setupPollMs.load(), runPollMs.load(), f.association, f.file, f.removal,
+                      f.at, f.cycle, f.http, f.stage, f.trace);
         return;
     }
     if (upper == "UITAP") {
@@ -840,8 +859,12 @@ void loop() {
 
     // Button events
     Press press{Button::NONE, millis()};
-    if (inputWorker) xQueueReceive(presses, &press, 0);
-    else press.event = gButton.poll();
+    // Only the loop consumes free images. Leave taps queued while both
+    // outstanding images are still owned by the panel task.
+    if (gUi.canAccept()) {
+        if (inputWorker) xQueueReceive(presses, &press, 0);
+        else press.event = gButton.poll();
+    }
     if (press.event != Button::NONE) {
         ++dispatched;
         const uint32_t latency = millis() - press.when;
@@ -890,6 +913,13 @@ void loop() {
         default: break;
     }
 
+    static uint32_t lastDraw = 0;
+    if (press.event != Button::NONE) {
+        lastDraw = millis();
+        gUi.setTripDose(gTripDoseMicroSv);
+        gUi.tick(dispatched, press.when, int(press.event));
+    }
+
     // While in picker mode, push the (possibly growing) list to the UI ~2 Hz.
     // The UI itself decides if anything actually changed and only redraws then.
     if (manualScanArmed && gRadia.isManualScanActive()) {
@@ -905,10 +935,7 @@ void loop() {
     static uint32_t lastBat = 0;
     static uint32_t lastBeat = 0;
     const uint32_t now = millis();
-    if ((now - lastBat) > 5000) {
-        lastBat = now;
-        gUi.setBatteryPercent(readBatteryPercent());
-    }
+    if (now - lastBat > 5000 && sampleBattery(now)) lastBat = now;
     // Persist cumulative dose to NVS only when the value has changed by at
     // least DOSE_NVS_DELTA_USV or the safety ceiling DOSE_NVS_MAX_INTERVAL_MS
     // has elapsed. Reduces flash wear from ~1M writes/year to a few
@@ -952,24 +979,9 @@ void loop() {
     }
 
     gUi.setTripDose(gTripDoseMicroSv);
-    static uint32_t lastDraw = 0;
-    if (press.event != Button::NONE || now - lastDraw >= cfg::UI_TICK_MS) {
+    if (press.event == Button::NONE && now - lastDraw >= cfg::UI_TICK_MS && gUi.canAccept()) {
         lastDraw = now;
-        const uint32_t drawStart = millis();
         gUi.tick();
-        if (press.event != Button::NONE) {
-            const uint32_t end = millis();
-            Serial.printf("[INPUT] event=%u type=%d screen=%d latencyMs=%u drawMs=%u at=main.cpp:%d\n",
-                          (unsigned)dispatched, (int)press.event, (int)gUi.screen(),
-                          (unsigned)(end-press.when), (unsigned)(end-drawStart), __LINE__);
-            static uint32_t lastSlow = 0;
-            if (end-press.when > 100 && (!lastSlow || end-lastSlow >= 10000)) {
-                lastSlow = end;
-                TRACK_EVENT("SLOW_UI", "screen=%d totalMs=%u drawMs=%u pollMax=%u",
-                            (int)gUi.screen(), (unsigned)(end-press.when),
-                            (unsigned)(end-drawStart), (unsigned)worstPollMs.load());
-            }
-        }
     }
     delay(2);
 }

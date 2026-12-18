@@ -1,4 +1,4 @@
-# Deploy and verify the car tracker · 3.0-rc3
+# Deploy and verify the car tracker · 3.0-rc4
 
 Use only `feature/lock-resilient-uploader`. This branch contains the earlier two session branches, the lock fix and this release candidate. Keep main and the previous branches unchanged. This runbook supersedes historical deployment, session-branch and device test instructions for this deployment. Do not start a new branch, modify production data by hand or commit local evidence.
 
@@ -27,20 +27,20 @@ $Py = '.\.venv\Scripts\python.exe'
 
 Use Python 3.11 or 3.12, Node 20+ and a working native GCC toolchain on PATH. Check each native exit code before continuing. The qualification command runs isolated API tests. Do not point standalone smoke, merge, repair, purge, recompute, wipe or disruptive legacy tests at the user's live system. The separate historical device suite deliberately reboots and changes pairing. Reserve it for an expendable bench setup.
 
-## 2. Deploy the ingest service before the board
+## 2. Verify the existing service before the board
 
-- Confirm the existing SSH target, remote project path, environment, MongoDB and container identity. Preserve the working remote .env. The bundled deploy script builds while the existing service runs and tags the running image as `vega-tracker-ingest:before-rc3`. Use its normal mode. Never use `-CopyEnv` for this upgrade. Keep an independent image tag for rollback before rerunning a failed deployment. If the installation is managed by another orchestrator, update that existing service with this commit instead of creating a parallel service. No viewer deployment is required.
+- RC4 uses the same file-v1 API as RC3. Leave the running service and database unchanged. Inspect the previous local evidence for the unexplained RC3 failed count. Match the boot, cycle, association or HTTP trace and removal result. Report an unknown cause as inconclusive.
+- Confirm previously exposed credentials were rotated without printing secrets. Inspect proxy controls privately. A public health response alone cannot establish access to ingest, archives or administrative routes. Flag missing protection and hold remote testing if unsafe. Do not modify network access or credentials during qualification.
 - Set `$Lan` to the configured home INGEST_URL with only the trailing `/ingest/csv` removed. Keep the path prefix if present. Set `$Remote` similarly from INGEST_URL2 if enabled. Inspect configuration locally without echoing credentials. Both routes must reach the same MongoDB. Confirm home is a reachable 2.4 GHz network and its profile is enabled. Use TLS on the hotspot and prefer TLS on LAN. Plain HTTP trusts the local network and cannot prevent forged receipts.
 - Run the health and cursor probe from a machine with route access. For an authenticated HTTPS endpoint set `TRACKER_CHECK_USER` and `TRACKER_CHECK_PASS` in the test process only. Remove them before a plain HTTP check. Never send basic auth over HTTP. The probe writes no sample rows. Compare returned source to the first 16 hex digits of the deployed Python file's SHA-256. The proxy must pass all X-Tracker-*, X-File-* and X-Request-ID headers, allow the POST route and forward GET /delivery/<digest>.
 
 ```powershell
-pwsh -NoProfile -File .\api\vega-tracker-ingest\deploy.ps1
 & $Py scripts/car_check.py --api $Lan --preflight
 # Only if the remote profile is configured, with its own HTTPS auth
 & $Py scripts/car_check.py --api $Remote --preflight
 ```
 
-Stop before flashing on a failed required route, wrong server, wrong build, incompatible database, missing field backup or failed host check. Fix deployment issues within the existing installation. If deployment breaks service, use the saved image and configuration to restore the previous service without touching MongoDB. Do not downgrade the service under an active rc3 tracker.
+Stop before flashing on a failed required route, wrong server, wrong build, incompatible database, missing field backup or failed host check. Preserve the evidence and report the blocker.
 
 ## 3. Flash once and verify responsiveness
 
@@ -48,7 +48,7 @@ Stop before flashing on a failed required route, wrong server, wrong build, inco
 & $Py scripts/qualify.py --port $Port --flash --trials 100000 --taps 1000 --seconds 300
 ```
 
-This builds an image with local credentials, flashes the V2 application and checks the running ELF prefix. Require `symbols_match_device=true`, `journal_dump=true`, no reset during testing, no input or sample drops, no journal loss, poll gap at most 30 ms and dispatch at most 100 ms. The expected upload-tool reset happens before monitoring. Do not press buttons during automated tests. A failure after flashing does not authorize another flash. Collect evidence before retrying. If a port re-enumerates, identify the same board before reconnecting. Test physical presses separately during uploads. Synthetic taps cannot prove switch mechanics.
+This builds an image with local credentials, flashes the V2 application and checks the running ELF prefix. Require `symbols_match_device=true`, `journal_dump=true`, no reset during testing, no input or sample drops, no journal loss, poll gap at most 30 ms and both dispatch and completed display update at most 100 ms. Inspect timing.completed, late, p50, p95, p99 and p100. Verify 1,000 completed taps, no late frames and a responsive physical button. Check orientation, offsets, color, edge pixels, stale text and flicker on all screens. Avoid destructive long holds. The expected upload-tool reset happens before monitoring. Do not press buttons during automated tests. A failure after flashing does not authorize another flash. Collect evidence before retrying. If a port re-enumerates, identify the same board before reconnecting. Test physical presses separately during uploads. Synthetic taps cannot prove switch mechanics.
 
 ## 4. Prove unattended operation
 
@@ -64,6 +64,18 @@ Keep the detector connected with a real outdoor GPS fix and the tracker powered.
 - Check manual button response during upload, BLE reconnect and an overnight powered run. Investigate every unexplained reset, including the earlier reconnect failure. A passing retry does not close a reset investigation. Verify the car USB supply actually stays powered long enough after parking. A powerless board cannot upload. Keep voltage protection enabled.
 - Review `summary.json`, `trace.jsonl`, `observations.jsonl`, API file_verified entries and final device inventory. A zero pending snapshot excludes an open day file. Check for fresh recording after the last successful transfer. Count actual distinct hash proofs, report measured speed and arrival-to-drain time. If a review flag appears, preserve it for investigation. Do not repair the database manually. Leave the device recording where safe.
 
-## 5. Return evidence
+## 5. Prove phone recovery and sustained delivery
+
+Use a monitoring host with uninterrupted API access. Keep the tracker on the intended profile for each test. Start each monitor outside an active transfer to avoid an ambiguous first delivery. For the handoff start with a backed-up real multi-chunk file, only the phone in reach and the host independently connected. Start monitoring before the first chunk. Interrupt only the test hotspot after the first non-final ACK and enter home coverage. The script checks boot, hash, offsets, networks, bytes and server proof. It sends no control commands. A file that fits one chunk cannot demonstrate resume.
+
+```powershell
+& $Py scripts/car_check.py --port $Port --api $Remote --network phone --cycles 2 --seconds 1800
+& $Py scripts/car_check.py --port $Port --api $Lan --network home --handoff --cycles 2 --seconds 2700
+& $Py scripts/car_check.py --port $Port --api $Lan --network home --min-seconds 28800 --seconds 30600 --cycles 8
+```
+
+The final command requires a fresh clean cycle after eight hours. Keep the host awake, GPS locked and detector connected. Review every captured delivery, failure delta, latency peak, journal, voltage gate and heap trend. Preserve evidence on any failure. A timing failure remains a failed run even if uploads succeeded. If movement or a real backlog is unavailable, record PENDING. Keep the unit on the bench until outstanding gates pass.
+
+## 6. Return evidence
 
 Report exact commit, board, firmware, ELF prefix, API build, backup result, tests passed/failed/skipped, actual transfers by network, file bytes, proof counts, observed outage and resume offsets, queue state, log losses, battery readings and unexpected resets. Use PASS, FAIL or PENDING for each condition. Give the private report directory and the first failing stage with trace ID. Do not publish credentials or raw logs. Do not merge or push. Leave the branch unchanged.

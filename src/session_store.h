@@ -196,6 +196,7 @@ private:
     // delete / wipe) and bumped by the written row length otherwise. It can
     // only over-estimate (mtime-tag churn), which errs toward dropping rows
     // early -- the safe direction for the ENOSPC gate.
+    size_t lfsCapacity_ = 0;
     volatile size_t usedCache_ = 0;
     bool recoveryOnly_ = false;
     Backend  backend_     = Backend::None;

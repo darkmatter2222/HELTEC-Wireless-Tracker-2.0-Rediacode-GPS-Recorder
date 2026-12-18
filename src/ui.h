@@ -34,9 +34,15 @@ public:
 
     // Picker entry / exit
     void enterPicker(const std::vector<RadiaCode::ScanResult>& results);
-    void exitPicker() { screen_ = SCREEN_STATS; forceFullRedraw_ = true; }
+    void exitPicker() { screen_ = SCREEN_STATS; }
 
-    void tick();
+    struct Metrics {
+        uint32_t painted, screen, ms, worst, compose, wait, transfer, pixels;
+    };
+    Metrics metrics() const;
+    bool asynchronous() const;
+    bool canAccept() const;
+    void tick(uint32_t event = 0, uint32_t when = 0, int type = 0);
     Screen screen() const { return screen_; }
 
     enum LongAction : uint8_t {
@@ -82,13 +88,7 @@ private:
     float              tripDoseMicroSv_ = 0.0f;  // µSv accumulated since last reset
     // v0.4.0: recording is always-on whenever RadiaCode + GPS fix are present,
     // so the legacy double-long-press stop-confirmation no longer exists.
-    bool               forceFullRedraw_ = true;
-    Screen             lastDrawnScreen_ = SCREEN_NORMAL_COUNT;
-
     static constexpr int MAX_FIELDS = 40;
-    String   prevText_[MAX_FIELDS];
-    uint16_t prevFg_[MAX_FIELDS] = {0};
-    uint8_t  prevSize_[MAX_FIELDS] = {0};
 
     // Picker state
     std::vector<RadiaCode::ScanResult> pickList_;

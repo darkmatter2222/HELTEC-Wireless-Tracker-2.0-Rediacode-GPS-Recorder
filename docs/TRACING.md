@@ -1,9 +1,9 @@
 # Follow one failure from the tracker to the API
 
-> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](CAR_DEPLOY.md). Stay on this branch for rc3. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Deploy the API first. Use the non-destructive car monitor for the field unit.
+> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](CAR_DEPLOY.md). Stay on this branch for rc4. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Verify the existing file-v1 API first. RC4 needs no service change. Use the non-destructive car monitor for the field unit.
 
 
-This guide applies to 3.0-rc3. Keep the original device powered. Capture evidence before restarting, clearing logs, changing networks or requesting another sync.
+This guide applies to 3.0-rc4. Keep the original device powered. Capture evidence before restarting, clearing logs, changing networks or requesting another sync.
 
 ## In the field
 
@@ -24,7 +24,9 @@ This guide applies to 3.0-rc3. Keep the original device powered. Capture evidenc
 | `ingest_committed` and no tracker acknowledgement | Check response delivery, proxy headers and link loss. Server completion cannot prove the tracker received the response. |
 | `ACK`, `REMOVED`, `REMOVE_FAIL` | Confirm the last acknowledged byte before checking local deletion. Compare remaining files with `LS`. |
 | `SKIP`, `STORE_REJECT`, `WRITE_FAIL`, `LOSS` | Separate missing fix or stale readings from storage failure, queue overflow and lost button events. Repeated rejection sites are sampled at powers of two. |
-| `SLOW_UI`, `INPUT` | Compare queued input to return from display tick with time in the draw call. These measurements exclude mechanical debounce and physical pixel response. |
+| `SLOW_UI`, `INPUT` | Match event to DIAG painted and paintScreen. Compare paintMs with composeUs, waitUs and spiUs. The latter includes pixel comparison, expansion and blocking transfer. Check bootPoll and runPoll against pollMax. |
+| `FAILURE` | Each failed increment has a category in assocFail, fileFail or removeFail. DIAG preserves failAt (uptime ms), failStage, failCycle, failHttp and failTrace until the next failure or boot. Association has no HTTP trace. Inspect the journal for earlier events and reason codes. |
+| `PARTIAL`, `RESUME`, `DELIVERED` | Follow full file hash and length across cycles. A chunk digest identifies one request. The home cursor must cover the acknowledged phone prefix and the server must verify the final file. |
 | `logLost`, `clipped`, `journal=0` | Evidence is incomplete. The runner fails on these conditions. Check free space, journal initialization and backlog. |
 
 ## Match a crash to code

@@ -10,7 +10,7 @@ import time
 
 import httpx
 import serial
-from qualify import EvidencePort, ROOT, VERSION, diagnostic, resolve_port
+from qualify import EvidencePort, ROOT, VERSION, diagnostic, resolve_port, timing_ok
 
 
 def preflight(client):
@@ -45,50 +45,83 @@ def check_delivery(client, record):
     return proof
 
 
-def observe(port, client, network, seconds, cycles, log, outage=False):
-    """Require fresh outdoor samples, then new successful automatic cycles."""
-    deadline = time.monotonic()+seconds
+def resumed_on_home(checkpoints, record, boot):
+    """Match a non-final phone ACK to a later home cursor and final receipt."""
+    if record["net"] != "1" or not record["trace"].startswith(boot+"-"):
+        return False
+    phone = {}
+    for item in checkpoints:
+        if (item["hash"] != record["hash"] or item["bytes"] != record["bytes"]
+                or not item["trace"].startswith(boot+"-")):
+            continue
+        cycle, offset = int(item["cycle"]), int(item["offset"])
+        if not 0 < offset < int(record["bytes"]):
+            continue
+        if item["kind"] == "[PARTIAL]" and item["net"] == "2":
+            phone[cycle] = offset
+        if (item["kind"] == "[RESUME]" and item["net"] == "1"
+                and cycle == int(record["cycle"])
+                and any(c < cycle and ack <= offset for c, ack in phone.items())):
+            return True
+    return False
+
+
+def observe(port, client, network, seconds, cycles, log, outage=False, minimum=0, handoff=False):
+    """Only count fresh cycles. Require a final proof after the minimum soak."""
+    start = time.monotonic()
     first = diagnostic(port)
-    if not first["enabled"]:
-        raise RuntimeError("Wi-Fi profiles disabled")
-    last = first
+    if not first["enabled"] or not timing_ok(first):
+        raise RuntimeError("Wi-Fi disabled or baseline input latency exceeded")
+    last = baseline = first
     offset = len(port.delivered)
-    proved = []
+    checkpoint = len(port.checkpoints) if handoff else 0
+    proved, files = [], []
     armed = None
     offline = not outage
-    while time.monotonic() < deadline:
+    resumed = False
+    while time.monotonic() - start < seconds:
         time.sleep(0.5)
         now = diagnostic(port)
         log.write(json.dumps(dict(now, hostTime=time.time()))+"\n")
         log.flush()
         if now["boot"] != first["boot"] or now["elf"] != first["elf"] or now["uptime"] < last["uptime"]:
             raise RuntimeError("Unexpected reboot")
-        if now["pollMax"] > 30 or now["dispatchMax"] > 100:
+        if not timing_ok(now):
             raise RuntimeError("Input latency exceeded")
         if now["review"] > first["review"] or now["retained"]:
             raise RuntimeError("Review or retained files need investigation")
-        if now["failed"] > first["failed"] and now["stage"] in ("association","transport") and now["pending"]:
+        if now["failed"] > first["failed"] and now["failStage"] in ("association","transport") and now["pending"]:
             offline = True
+        for r in port.delivered[offset:]:
+            if not r["trace"].startswith(first["boot"]+"-"):
+                raise RuntimeError("Delivery from another boot")
+            if int(r["net"]) != network and not (handoff and not resumed and r["net"] == "2"):
+                raise RuntimeError("Delivery on unexpected network")
+            proof = check_delivery(client, r)
+            files.append(dict(record=r, proof=proof))
+            if handoff and resumed_on_home(port.checkpoints[checkpoint:], r, first["boot"]):
+                resumed = True
+        offset = len(port.delivered)
         if (armed is None and offline and now["ble"] == 4 and now["fix"] and
-                now["recorded"] >= last["recorded"] and now["recorded"] >= first["recorded"]+5):
+                now["recorded"] >= last["recorded"] and now["recorded"] >= baseline["recorded"]+5):
             armed = now["clean"]
-            offset = len(port.delivered)
         if (armed is not None and now["clean"] > armed and now["known"] and
-                not now["pending"] and now["cleanNet"] == network and now["uploaded"] > first["uploaded"]):
-            group = [r for r in port.delivered[offset:] if int(r["cycle"]) == now["clean"]
-                     and int(r["net"]) == network and r["trace"].startswith(now["boot"]+"-")]
-            if group:
-                proofs = [check_delivery(client, r) for r in group]
-                if sum(p["rows"] for p in proofs) > 0:
-                    proved.append({"cycle":now["clean"], "files":proofs})
-                    print("Verified automatic cycle",now["clean"],"files",len(group),flush=True)
-                    if len(proved) >= cycles:
-                        return {"first":first, "last":now, "proofs":proved}
-                    first = now
-                    armed = None
-                    offline = True
+                not now["pending"] and now["cleanNet"] == network and now["uploaded"] > baseline["uploaded"]):
+            group = [f["proof"] for f in files if int(f["record"]["cycle"]) == now["clean"]
+                     and int(f["record"]["net"]) == network]
+            if sum(p["rows"] for p in group) > 0:
+                proved.append({"cycle":now["clean"], "files":group})
+                print("Verified automatic cycle",now["clean"],"files",len(group),flush=True)
+                elapsed = time.monotonic()-start
+                if len(proved) >= cycles and elapsed >= minimum and (not handoff or resumed):
+                    if len(files) != now["uploaded"] - first["uploaded"]:
+                        raise RuntimeError("Delivery count and captured evidence disagree")
+                    return {"first":first, "last":now, "proofs":proved, "deliveries":files,
+                            "elapsed":elapsed, "resumedOnHome":resumed}
+                baseline = now
+                armed = None
         last = now
-    raise TimeoutError("Insufficient fresh recording, outage or verified delivery evidence")
+    raise TimeoutError("Insufficient fresh recording, duration, network recovery or verified delivery evidence")
 
 
 def main():
@@ -100,12 +133,16 @@ def main():
     parser.add_argument("--network", choices=("home","phone"), default="home")
     parser.add_argument("--cycles", type=int, default=2)
     parser.add_argument("--seconds", type=int, default=900)
+    parser.add_argument("--min-seconds", type=int, default=0, help="require a clean cycle after this duration")
+    parser.add_argument("--handoff", action="store_true", help="require partial phone transfer resumed at home")
     args = parser.parse_args()
+    if args.handoff and args.network != "home":
+        parser.error("Handoff must end at home")
     if not args.preflight and not args.port:
         parser.error("Provide --port or --preflight")
     url = httpx.URL(args.api)
     if (url.scheme not in ("http","https") or not url.host or url.userinfo or url.query or url.fragment or
-            args.cycles < 1 or args.seconds < 1):
+            args.cycles < 1 or not 0 <= args.min_seconds < args.seconds):
         parser.error("Invalid base URL or duration")
     auth = None
     if os.getenv("TRACKER_CHECK_USER"):
@@ -115,7 +152,7 @@ def main():
     out = ROOT/"qualification"/time.strftime("car-%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=False)
     report = {"result":"INCOMPLETE","firmware":VERSION,"network":args.network,
-              "outageRequired":args.outage,"cyclesRequired":args.cycles}
+              "outageRequired":args.outage,"cyclesRequired":args.cycles,"minimum":args.min_seconds,"handoff":args.handoff}
     try:
         with httpx.Client(base_url=str(url).rstrip("/")+"/", auth=auth, timeout=25,
                           follow_redirects=False, trust_env=False) as client:
@@ -133,7 +170,8 @@ def main():
                     port = EvidencePort(ser,trace)
                     try:
                         report["evidence"] = observe(port,client,1 if args.network=="home" else 2,
-                                                     args.seconds,args.cycles,log,args.outage)
+                                                     args.seconds,args.cycles,log,args.outage,
+                                                     args.min_seconds,args.handoff)
                     finally:
                         report["journal"] = port.journal()
                     if not report["journal"]:

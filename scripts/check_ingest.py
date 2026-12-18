@@ -37,7 +37,7 @@ class Ingest(unittest.TestCase):
 
     def part(self, whole, chunk, offset=0, status=200, probe=False, extra=None):
         headers = {"X-Session-Id":"2023-11-14", "X-Tracker-Id":"esp32-test",
-                   "X-Firmware":"3.0-rc3", "X-Tracker-Protocol":"file-v1",
+                   "X-Firmware":car_check.VERSION, "X-Tracker-Protocol":"file-v1",
                    "X-File-SHA256":sha(whole), "X-File-Bytes":str(len(whole)),
                    "X-Tracker-Offset":str(offset), "X-Tracker-SHA256":sha(chunk),
                    "X-Tracker-Probe":"1" if probe else "0"}

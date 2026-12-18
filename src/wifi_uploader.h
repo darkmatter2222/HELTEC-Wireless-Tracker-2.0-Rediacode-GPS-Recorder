@@ -62,7 +62,15 @@ public:
     Phase     phase()          const { return (Phase)phase_; }
     uint32_t  consecutiveFailures() const { return consecutiveFailures_; }
     uint32_t  uploadedCount()  const { return uploadedCount_; }
-    uint32_t  failedCount()    const { return failedCount_; }
+    struct Failures {
+        uint32_t association = 0, file = 0, removal = 0, at = 0, cycle = 0;
+        int http = 0;
+        const char* stage = "none"; // static literal
+        char trace[32] = "none";
+        uint32_t count() const { return association + file + removal; }
+    };
+    Failures failures() const;
+    uint32_t failedCount() const { return failures().count(); }
     uint32_t  lastAttemptMs()  const { return lastAttempt_; }
     uint32_t  lastSuccessMs()  const { return lastSuccess_; }
     // millis() at which the next upload cycle is scheduled (0 if unknown).
@@ -147,7 +155,10 @@ private:
     volatile uint32_t lastSuccess_   = 0;
     volatile uint32_t nextAttempt_   = 0;
     volatile uint32_t uploadedCount_  = 0;
-    volatile uint32_t failedCount_    = 0;
+    mutable portMUX_TYPE failureLock_ = portMUX_INITIALIZER_UNLOCKED;
+    Failures failures_;
+    enum class Failure { Association, File, Removal };
+    void noteFailure(Failure kind);
     volatile int      lastHttpStatus_ = 0;
     volatile uint8_t  activeNet_      = 0;  // ActiveNet enum
 

@@ -147,6 +147,30 @@ void WifiUploader::begin(SessionStore* store) {
                   (int)WiFi.getTxPower());
 }
 
+WifiUploader::Failures WifiUploader::failures() const {
+    portENTER_CRITICAL(&failureLock_);
+    const auto copy = failures_;
+    portEXIT_CRITICAL(&failureLock_);
+    return copy;
+}
+
+void WifiUploader::noteFailure(Failure kind) {
+    auto f = failures();
+    if (kind == Failure::Association) ++f.association;
+    else if (kind == Failure::Removal) ++f.removal;
+    else ++f.file;
+    f.at = millis();
+    f.cycle = cycle_;
+    f.http = lastHttpStatus_;
+    f.stage = result_;
+    strlcpy(f.trace, kind == Failure::Association ? "none" : trace_, sizeof(f.trace));
+    portENTER_CRITICAL(&failureLock_);
+    failures_ = f;
+    portEXIT_CRITICAL(&failureLock_);
+    TRACK_EVENT("FAILURE", "n=%u cycle=%u stage=%s trace=%s http=%d reason=%u",
+                f.count(), f.cycle, f.stage, f.trace, f.http, unsigned(disconnectReason()));
+}
+
 void WifiUploader::requestNow() {
     // v2.3: stamp the deadline as "now" so the STORAGE countdown flips to
     // "Next sync: soon" immediately. Previously nextAttempt_ kept the pre-poke
@@ -176,12 +200,12 @@ void WifiUploader::taskLoop() {
     for (;;) {
         esp_task_wdt_reset();
         const uint32_t okBefore = uploadedCount_;
-        const uint32_t failBefore = failedCount_;
+        const uint32_t failBefore = failedCount();
         ++cycle_;
         request_ = 0;
         event_log::markRequest(cycle_, 0);
         runOnce();
-        if (failedCount_ > failBefore && uploadedCount_ == okBefore) {
+        if (failedCount() > failBefore && uploadedCount_ == okBefore) {
             ++consecutiveFailures_;
             // A service outage must not reboot the recorder or lose RAM queues.
             if (consecutiveFailures_ == cfg::WIFI_FAIL_REBOOT_THRESHOLD)
@@ -534,6 +558,9 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
         ackBytes_ = start + n;
         event_log::markUpload(ackBytes_, fileSize);
         ++lastChunks_;
+        if (lastChunks_ == 1 && !final)
+            Serial.printf("[PARTIAL] trace=%s cycle=%u net=%u hash=%s offset=%u bytes=%u\n",
+                          trace_, cycle_, unsigned(lastNet_), fileHash_, unsigned(ackBytes_), unsigned(fileSize));
         if (ackBytes_ == fileSize || lastChunks_ % 32 == 0)
             TRACK_EVENT("ACK", "trace=%s ack=%u/%u chunks=%u", trace_,
                         (unsigned)ackBytes_, (unsigned)fileSize, (unsigned)lastChunks_);
@@ -557,7 +584,11 @@ bool WifiUploader::uploadOne(const String& filename, const String& sessionId, si
     offset = ack;
     ackBytes_ = ack;
     event_log::markUpload(ack, fileSize);
-    if (ack) TRACK_EVENT("RESUME", "offset=%u hash=%s", (unsigned)ack, fileHash_);
+    if (ack) {
+        TRACK_EVENT("RESUME", "offset=%u hash=%s", (unsigned)ack, fileHash_);
+        Serial.printf("[RESUME] trace=%s cycle=%u net=%u hash=%s offset=%u bytes=%u\n",
+                      trace_, cycle_, unsigned(lastNet_), fileHash_, unsigned(ack), unsigned(fileSize));
+    }
     const auto result = delivery::transfer(buf.get(), capacity,
                                            fileSize, ack, read, post);
     http.end();
@@ -706,7 +737,7 @@ uint32_t WifiUploader::runOnce() {
     const uint32_t before = connectAttempts_;
     if (!connectWifi()) {
         result_ = "association";
-        ++failedCount_;
+        noteFailure(Failure::Association);
         busy_ = false;
         phase_ = (uint8_t)Phase::Idle;
         event_log::markWifiInFlight(false);
@@ -770,10 +801,10 @@ uint32_t WifiUploader::runOnce() {
                 TRACK_EVENT("REMOVE_FAIL", "trace=%s file=%s", trace_, p.filename.c_str());
                 Serial.printf("[UPLOAD] %s: server OK but local remove failed (%s)\n",
                               p.sessionId.c_str(), p.filename.c_str());
-                ++failedCount_;
+                noteFailure(Failure::Removal);
             }
         } else {
-            ++failedCount_;
+            noteFailure(Failure::File);
             if (lastHttpStatus_ == 409 || lastHttpStatus_ == 422 ||
                 !strcmp(result_, "framing") || !strcmp(result_, "empty")) {
                 auto& entry = deferred_[deferredSlot_++ % 8];

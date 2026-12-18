@@ -38,6 +38,7 @@ class EvidencePort:
         self.port = port
         self.output = output
         self.delivered = []
+        self.checkpoints = []
 
     def write(self, data):
         return self.port.write(data)
@@ -45,11 +46,15 @@ class EvidencePort:
     def readline(self):
         raw = self.port.readline()
         line = raw.decode("utf8", "replace").strip()
-        if line.startswith("[DELIVERED] "):
+        if line.startswith(("[DELIVERED] ", "[PARTIAL] ", "[RESUME] ")):
             fields = dict(re.findall(r"(\w+)=([^ ]+)", line))
             if re.fullmatch("[0-9a-f]{64}", fields.get("hash","")):
-                self.delivered.append(fields)
-        if line.startswith(("[VERIFIED] ", "[DELIVERED] ", "[DIAG] ", "[INPUT] ", "[POST] ", "[UPLOAD] ", "[LOG] ",
+                if line.startswith("[DELIVERED] "):
+                    self.delivered.append(fields)
+                else:
+                    fields["kind"] = line.split()[0]
+                    self.checkpoints.append(fields)
+        if line.startswith(("[PARTIAL] ", "[RESUME] ", "[VERIFIED] ", "[DELIVERED] ", "[DIAG] ", "[INPUT] ", "[POST] ", "[UPLOAD] ", "[LOG] ",
                             "Backtrace:", "Guru Meditation Error:", "ELF file SHA256:")) or (
                 re.match(r"^\d+,\d+,[A-Z_]+,", line) and "boot=" in line):
             self.output.write(json.dumps({"utc": datetime.now(timezone.utc).isoformat(),
@@ -81,7 +86,10 @@ def diagnostic(port, timeout=4):
                         "screen", "events", "uptime", "dispatchMax", "pollMax", "uploaded",
                         "failed", "ack", "total", "http", "enabled", "pending", "samples", "journal", "logLost", "clipped",
                         "known", "clean", "cleanNet", "review", "retained", "recorded",
-                        "ble", "fix", "minHeap", "largest"):
+                        "ble", "fix", "minHeap", "largest", "display", "painted", "paintScreen",
+                        "paintMs", "paintMax", "composeUs", "waitUs", "spiUs", "pixels",
+                        "bootPoll", "runPoll", "assocFail", "fileFail", "removeFail",
+                        "failAt", "failCycle", "failHttp"):
                 fields[key] = int(fields[key])
         except (ValueError, KeyError):
             port.write(b"DIAG\n")
@@ -90,6 +98,10 @@ def diagnostic(port, timeout=4):
                 re.fullmatch(r"[0-9a-f]{16}", fields.get("elf",""))):
             port.write(b"DIAG\n")
             continue
+        if fields["display"] != 1 or not fields.get("failStage") or not fields.get("failTrace"):
+            raise RuntimeError("Missing display worker or failure diagnostics")
+        if fields["failed"] != sum(fields[k] for k in ("assocFail","fileFail","removeFail")):
+            raise RuntimeError("Unaccounted upload failure")
         if not fields["journal"] or fields["logLost"] or fields["clipped"]:
             raise RuntimeError("Incomplete journal, see trace.jsonl")
         if not fields["input"] or not fields["storage"] or any(
@@ -99,7 +111,17 @@ def diagnostic(port, timeout=4):
     raise TimeoutError("No complete DIAG reply from the target firmware")
 
 
-def exercise(port, taps, seconds, sync, log):
+def timing_ok(snapshot):
+    return (snapshot["dispatchMax"] <= 100 and snapshot["pollMax"] <= 30
+            and snapshot["paintMax"] <= 100)
+
+
+def exercise(port, taps, seconds, sync, log, metrics=None):
+    if metrics is None:
+        metrics = {}
+    samples = {key: [] for key in ("paintMs", "composeUs", "waitUs", "spiUs", "pixels")}
+    metrics.update(completed=0, late=0)
+
     def observe():
         snapshot = diagnostic(port)
         snapshot["hostUtc"] = datetime.now(timezone.utc).isoformat()
@@ -118,33 +140,47 @@ def exercise(port, taps, seconds, sync, log):
     previous = before
     for i in range(taps):
         port.write(b"UITAP\n")
-        deadline = time.monotonic() + 1.0
+        # Allow time to classify late events. The 100 ms acceptance limit stays fixed.
+        deadline = time.monotonic() + 5
+        expected = previous["events"] + 1
+        screen = (previous["screen"] + 1) % 4
         while True:
             time.sleep(0.025)
             current = observe()
-            if current["events"] > previous["events"]:
+            if current["boot"] != before["boot"] or current["elf"] != before["elf"] or current["uptime"] < previous["uptime"]:
+                raise RuntimeError(f"Reboot or image change during tap {i+1}")
+            if current["events"] not in (expected-1, expected) or current["painted"] > expected:
+                raise RuntimeError(f"Unexpected input count at tap {i+1}")
+            if current["events"] == expected and current["painted"] == expected:
+                if current["screen"] != screen or current["paintScreen"] != screen or not current["pixels"]:
+                    raise RuntimeError(f"Incorrect screen or empty transfer at tap {i+1}")
                 break
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"Tap {i+1} not handled")
-        if (current["events"] != previous["events"] + 1 or
-                current["screen"] != (previous["screen"] + 1) % 4 or
-                current["boot"] != previous["boot"] or current["uptime"] < previous["uptime"]):
-            raise RuntimeError("Unexpected screen, input count or reboot")
+                missing = "dispatch" if current["events"] < expected else "display completion"
+                raise RuntimeError(f"Tap {i+1} missing {missing} after 5s")
+        metrics["completed"] += 1
+        metrics["late"] += int(current["paintMs"] > 100)
+        for key, values in samples.items():
+            values.append(current[key])
         previous = current
+    for key, values in samples.items():
+        if values:
+            values.sort()
+            metrics[key] = {f"p{q}": values[(len(values)*q+99)//100-1] for q in (50,95,99,100)}
     while time.monotonic() - start < seconds:
         time.sleep(max(0, min(1, seconds - (time.monotonic() - start))))
         current = observe()
         if current["boot"] != previous["boot"] or current["uptime"] < previous["uptime"]:
             raise RuntimeError("Device restarted during observation")
         previous = current
-    if previous["dispatchMax"] > 100 or previous["pollMax"] > 30:
+    if metrics["late"] or not timing_ok(previous):
         raise RuntimeError("Input timing budget exceeded, see diagnostics")
     if sync and (previous["uploaded"] <= before["uploaded"] or
                  previous["failed"] != before["failed"] or previous["pending"] or
                  previous["clean"] <= before["clean"] or not previous["known"] or
                  previous["retained"] or previous["review"] != before["review"]):
         raise RuntimeError("No clean verified drain in observation window")
-    return {"first": before, "last": previous, "synthetic_taps": taps,
+    return {"timing": metrics, "first": before, "last": previous, "synthetic_taps": taps,
             "sync": "verified" if sync else "not requested"}
 
 
@@ -256,7 +292,8 @@ def main():
                     port = EvidencePort(ser, stream)
                     try:
                         with (out / "diagnostics.jsonl").open("w", encoding="utf8") as log:
-                            report["device"] = exercise(port, args.taps, args.seconds, args.sync, log)
+                            report["timing"] = {}
+                            report["device"] = exercise(port, args.taps, args.seconds, args.sync, log, report["timing"])
                     finally:
                         try:
                             report["journal_dump"] = port.journal()

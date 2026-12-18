@@ -10,6 +10,10 @@ class FakeUSB:
     def __init__(self, **extra):
         self.state=dict(fw=qualify.VERSION, input=1, lost=0, sampleDrops=0, diskDrops=0,
                         recovery=0, storage=1, screen=0, events=0, uptime=5, dispatchMax=4,
+                        display=1, painted=0, paintScreen=0, paintMs=15, paintMax=19,
+                        composeUs=401, waitUs=10, spiUs=12800, pixels=12000, bootPoll=5, runPoll=6,
+                        assocFail=0, fileFail=0, removeFail=0, failAt=0, failCycle=0,
+                        failHttp=0, failStage="none", failTrace="none", stage="idle",
                         pollMax=6, uploaded=0, failed=0, ack=0, total=9000, http=0, enabled=1,
                         known=1, clean=0, cleanNet=1, review=0, retained=0, recorded=5, ble=4, fix=1,
                         minHeap=70000, largest=34000, pending=1, samples=0, journal=1, logLost=0, clipped=0, boot="abcdef00", elf="1234567890abcdef")
@@ -21,6 +25,7 @@ class FakeUSB:
         if data==b'UITAP\n':
             self.state['events']+=1
             self.state['screen']=(self.state['screen']+1)%4
+            self.state.update(painted=self.state['events'], paintScreen=self.state['screen'])
         if data==b'SYNC\n':
             self.state.update(ack=9000, http=200, uploaded=1, pending=0, clean=1)
 
@@ -38,6 +43,32 @@ class Runner(unittest.TestCase):
         result=qualify.exercise(usb,1000,0,False,StringIO())
         self.assertEqual(result['last']['events'],1000)
         self.assertEqual(set(usb.sent),{b'UITAP\n',b'DIAG\n'})
+
+    def test_delayed_completion(self):
+        usb=FakeUSB()
+        initial=usb.readline()
+        usb.state.update(events=1,screen=1)
+        queued=usb.readline()
+        usb.state.update(painted=1,paintScreen=1)
+        with patch.object(usb,"readline",side_effect=[initial,queued,usb.readline()]), patch("qualify.time.sleep"):
+            result=qualify.exercise(usb,1,0,False,StringIO())
+        self.assertEqual(result["timing"]["paintMs"]["p99"],15)
+
+    @patch("qualify.time.sleep")
+    def test_late_is_failure_after_collecting(self,_):
+        metrics={}
+        with self.assertRaisesRegex(RuntimeError,"timing"):
+            qualify.exercise(FakeUSB(paintMs=101,paintMax=101),20,0,False,StringIO(),metrics)
+        self.assertEqual(metrics["late"],20)
+        self.assertEqual(metrics["paintMs"]["p100"],101)
+
+    def test_timeout_stage(self):
+        for events, stage in [(0,"dispatch"),(1,"display completion")]:
+            usb=FakeUSB()
+            with patch.object(usb,"write",side_effect=lambda data: usb.state.update(events=events) if data==b'UITAP\n' else None), \
+                 patch("qualify.time.monotonic",side_effect=range(100)), patch("qualify.time.sleep"), \
+                 self.assertRaisesRegex(RuntimeError,"missing "+stage):
+                qualify.exercise(usb,1,0,False,StringIO())
 
     def test_partial_serial_reply(self):
         usb=FakeUSB()
@@ -63,7 +94,7 @@ class Runner(unittest.TestCase):
         self.assertEqual(qualify.exercise(FakeUSB(),4,0,True,StringIO())['sync'],'verified')
 
     def test_false_success(self):
-        for state in [dict(known=0),dict(retained=1),dict(fw='old'),dict(journal=0),dict(logLost=3),dict(clipped=1),dict(lost=1),dict(storage=0),dict(sampleDrops=1),
+        for state in [dict(display=0),dict(failed=1),dict(pixels=0),dict(paintMax=101),dict(known=0),dict(retained=1),dict(fw='old'),dict(journal=0),dict(logLost=3),dict(clipped=1),dict(lost=1),dict(storage=0),dict(sampleDrops=1),
                       dict(recovery=1),dict(screen=4),dict(pending=0),dict(dispatchMax=101)]:
             with self.subTest(state=state), self.assertRaises(RuntimeError):
                 qualify.exercise(FakeUSB(**state),1,0,True,StringIO())
@@ -74,11 +105,11 @@ class Runner(unittest.TestCase):
             def readline(self):
                 n=len(self.sent)
                 if n==2:
-                    self.state.update(failed=1,stage="association",recorded=12)
+                    self.state.update(failed=1,assocFail=1,failStage="association",stage="association",recorded=12)
                 if n in (3,5):
                     cycle=n-1
                     self.delivered.append(dict(trace="abcdef00-00000002-00000001",cycle=str(cycle),net="1"))
-                    self.state.update(stage="verified",clean=cycle,uploaded=cycle,pending=0)
+                    self.state.update(stage="verified",clean=cycle,uploaded=(n-1)//2,pending=0)
                 if n==4:
                     self.state.update(recorded=22)
                 return super().readline()
@@ -87,6 +118,54 @@ class Runner(unittest.TestCase):
             evidence=car_check.observe(port,None,1,10,2,StringIO(),True)
         self.assertEqual(len(evidence["proofs"]),2)
         self.assertEqual(set(port.sent),{b"DIAG\n"})
+
+    def test_same_file_handoff(self):
+        digest="a"*64
+        lines = [
+            f"[PARTIAL] trace=abcdef00-1-1 cycle=1 net=2 hash={digest} offset=1024 bytes=4096",
+            f"[RESUME] trace=abcdef00-2-1 cycle=2 net=1 hash={digest} offset=2048 bytes=4096",
+            f"[DELIVERED] trace=abcdef00-2-2 cycle=2 net=1 hash={digest} bytes=4096"]
+        port=qualify.EvidencePort(FakeUSB(),StringIO())
+        with patch.object(port.port,"readline",side_effect=[s.encode() for s in lines]):
+            for _ in lines:
+                port.readline()
+        phone, home=port.checkpoints
+        def resumed(items):
+            return car_check.resumed_on_home(items,port.delivered[0],"abcdef00")
+        self.assertTrue(resumed([phone,home]))
+        self.assertFalse(resumed([home,phone]))
+        for bad in [dict(net="2"),dict(hash="b"*64),dict(offset="1"),dict(offset="4096"),
+                    dict(trace="bad-2"),dict(bytes="4000"),dict(cycle="1")]:
+            self.assertFalse(resumed([phone,dict(home,**bad)]))
+
+    def test_soak_cannot_pass_early(self):
+        class Early(FakeUSB):
+            def readline(self):
+                if len(self.sent)==2:
+                    self.state.update(recorded=11)
+                if len(self.sent)==3:
+                    self.delivered.append(dict(trace="abcdef00-2-1",cycle="2",net="1"))
+                    self.state.update(clean=2,uploaded=1,pending=0)
+                return super().readline()
+        usb=Early()
+        usb.delivered=[]
+        with patch("car_check.time.sleep"), patch("car_check.time.monotonic",side_effect=range(100)), \
+             patch("car_check.check_delivery",return_value={"rows":5}), self.assertRaises(TimeoutError):
+            car_check.observe(usb,None,1,30,1,StringIO(),minimum=24)
+
+    def test_reject_wrong_network_and_reset(self):
+        class Wrong(FakeUSB):
+            def readline(self):
+                if len(self.sent)==2:
+                    self.delivered.append(dict(trace="abcdef00-2-1",cycle="2",net="2"))
+                    if reset:
+                        self.state.update(boot="ffffff00")
+                return super().readline()
+        for reset in (True, False):
+            usb=Wrong()
+            usb.delivered=[]
+            with patch("car_check.time.sleep"), self.assertRaisesRegex(RuntimeError,"reboot" if reset else "network"):
+                car_check.observe(usb,None,1,10,1,StringIO())
 
     def test_idle_is_not_arrival(self):
         usb=FakeUSB()

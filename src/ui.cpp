@@ -1,3 +1,5 @@
+#include "display_logic.h"
+#include "event_log.h"
 #include "ui.h"
 #include "config.h"
 #include "button_logic.h"
@@ -27,24 +29,85 @@ public:
     }
 };
 
-// HTIT-Tracker V1.2 SPI pins (custom HSPI, not default).
-// Software-SPI constructor avoids the lib re-binding the HW SPI peripheral.
-Tracker_ST7735 tft(cfg::TFT_CS, cfg::TFT_DC,
-                   cfg::TFT_MOSI, cfg::TFT_SCLK,
-                   cfg::TFT_RST);
+#if defined(TRACKER_HW_V2)
+SPIClass panelBus(HSPI);
+Tracker_ST7735 panel(&panelBus, cfg::TFT_CS, cfg::TFT_DC, cfg::TFT_RST);
+#else
+Tracker_ST7735 panel(cfg::TFT_CS, cfg::TFT_DC, cfg::TFT_MOSI, cfg::TFT_SCLK, cfg::TFT_RST);
+#endif
+static_assert(cfg::TFT_W == lcd::W && cfg::TFT_H == lcd::H, "panel size");
+enum : uint16_t { COL_BG, COL_FG, COL_DIM, COL_GREEN, COL_RED,
+                  COL_AMBER, COL_CYAN, COL_HEADER, COL_PICK };
 
-constexpr uint16_t COL_BG       = ST77XX_BLACK;
-constexpr uint16_t COL_FG       = 0xFFFF;
-constexpr uint16_t COL_DIM      = 0x8C71;     // light gray, readable on black
-constexpr uint16_t COL_GREEN    = 0x07E0;
-// This panel's MADCTL is BGR, not RGB, so R and B bit fields are swapped
-// relative to the Adafruit defaults.  Green (center 6 bits) is unaffected.
-// 0xF800 renders blue; 0x001F renders red.  0xFD20 renders cyan; 0x053F renders amber.
-constexpr uint16_t COL_RED      = 0x001F;
-constexpr uint16_t COL_AMBER    = 0x053F;
-constexpr uint16_t COL_CYAN     = 0xFFE0;     // BGR-corrected cyan
-constexpr uint16_t COL_HEADER   = 0x10A2;     // dark blue band
-constexpr uint16_t COL_PICK     = 0x041F;     // selected row highlight
+class Surface : public Adafruit_GFX {
+public:
+    Surface() : Adafruit_GFX(lcd::W, lcd::H) {}
+    lcd::Frame* frame = nullptr;
+    void drawPixel(int16_t x, int16_t y, uint16_t color) override {
+        frame->put(x, y, color);
+    }
+} tft;
+
+struct Image : lcd::Frame {
+    uint32_t event, when, started, composed;
+    int screen, type;
+};
+Image pool[3];
+uint16_t stripe[lcd::W * lcd::Rows];
+QueueHandle_t available, ready;
+bool worker = false;
+portMUX_TYPE metricsLock = portMUX_INITIALIZER_UNLOCKED;
+Ui::Metrics stats{};
+
+// Only this consumer owns the panel after initialization. The producer never
+// changes an image until it comes back via available.
+void present(Image* next, Image* previous) {
+    uint32_t start = micros(), pixels = 0;
+    for (int y = 0; y < lcd::H; y += lcd::Rows) {
+        auto b = next->dirty(previous, y);
+        if (!b.width) continue;
+        next->expand(b, y, stripe);
+        panel.startWrite();
+        panel.setAddrWindow(b.x, y, b.width, lcd::Rows);
+        panel.writePixels(stripe, b.width * lcd::Rows, true);
+        panel.endWrite();
+        pixels += b.width * lcd::Rows;
+    }
+    uint32_t finish = micros(), end = millis();
+    if (!next->event) return;
+    const uint32_t elapsed = end - next->when;
+    portENTER_CRITICAL(&metricsLock);
+    stats.painted = next->event;
+    stats.screen = next->screen;
+    stats.ms = elapsed;
+    if (elapsed > stats.worst) stats.worst = elapsed;
+    stats.compose = next->composed - next->started;
+    stats.wait = start - next->composed;
+    stats.transfer = finish - start;
+    stats.pixels = pixels;
+    portEXIT_CRITICAL(&metricsLock);
+    Serial.printf("[INPUT] event=%u type=%d screen=%d latencyMs=%u composeUs=%u waitUs=%u spiUs=%u pixels=%u at=ui.cpp:%d\n",
+                  next->event, next->type, next->screen, elapsed, next->composed-next->started,
+                  start-next->composed, finish-start, pixels, __LINE__);
+    static uint32_t lastSlow = 0;
+    if (elapsed > 100 && (!lastSlow || end-lastSlow >= 10000)) {
+        lastSlow = end;
+        TRACK_EVENT("SLOW_UI", "event=%u screen=%d totalMs=%u composeUs=%u waitUs=%u spiUs=%u",
+                    next->event, next->screen, elapsed, next->composed-next->started,
+                    start-next->composed, finish-start);
+    }
+}
+
+void displayTask(void*) {
+    Image* previous = nullptr;
+    for (;;) {
+        Image* next;
+        if (xQueueReceive(ready, &next, portMAX_DELAY) != pdTRUE) continue;
+        present(next, previous);
+        if (previous) xQueueSend(available, &previous, portMAX_DELAY);
+        previous = next;
+    }
+}
 
 constexpr int HEADER_H = 12;
 
@@ -72,30 +135,40 @@ uint16_t stateColor(RadiaCode::State s) {
 
 // ---------------------------------------------------------------------------
 void Ui::begin() {
-    tft.initR(INITR_MINI160x80);
-    tft.setRotation(cfg::TFT_ROTATION);
-    tft.applyMiniOffsets();               // kills rainbow edge pixels
-    // V1.2 panels are inverted (so invertDisplay(true) gives black BG); V2
-    // panels are not. Mismatch == fully white screen, the symptom users see
-    // when V1.2 firmware boots on a V2 board.
-    tft.invertDisplay(cfg::TFT_INVERT);
-    tft.fillScreen(COL_BG);
+#if defined(TRACKER_HW_V2)
+    panelBus.begin(cfg::TFT_SCLK, -1, cfg::TFT_MOSI, -1);
+#endif
+    panel.initR(INITR_MINI160x80);
+#if defined(TRACKER_HW_V2)
+    panel.setSPISpeed(16000000);
+#endif
+    panel.setRotation(cfg::TFT_ROTATION);
+    panel.applyMiniOffsets();
+    panel.invertDisplay(cfg::TFT_INVERT);
+    panel.fillScreen(0);
     tft.setTextWrap(false);
-    tft.setTextColor(COL_FG, COL_BG);
-
-    // Splash for ~600 ms so the user knows the panel is alive.
-    tft.setTextSize(2);
-    tft.setCursor(20, 22);
-    tft.setTextColor(COL_GREEN, COL_BG);
-    tft.print("HTIT-RC");
-    tft.setTextSize(1);
-    tft.setCursor(40, 50);
-    tft.setTextColor(COL_DIM, COL_BG);
-    tft.print("booting...");
-    delay(600);
-    tft.fillScreen(COL_BG);
-    forceFullRedraw_ = true;
+    available = xQueueCreate(3, sizeof(Image*));
+    ready = xQueueCreate(3, sizeof(Image*));
+    if (available && ready) {
+        for (auto& image : pool) {
+            Image* ptr = &image;
+            xQueueSend(available, &ptr, 0);
+        }
+        worker = xTaskCreatePinnedToCore(displayTask, "panel", 4608, nullptr,
+                                         2, nullptr, 0) == pdPASS;
+    }
+    Serial.printf("[UI] buffered=1 worker=%d frameBytes=%u\n", worker, unsigned(sizeof(Image)));
 }
+
+Ui::Metrics Ui::metrics() const {
+    portENTER_CRITICAL(&metricsLock);
+    auto copy = stats;
+    portEXIT_CRITICAL(&metricsLock);
+    return copy;
+}
+
+bool Ui::asynchronous() const { return worker; }
+bool Ui::canAccept() const { return !worker || uxQueueMessagesWaiting(available); }
 
 void Ui::setSources(GpsModule* gps, SessionStore* store, RadiaCode* rc) {
     gps_ = gps; store_ = store; rc_ = rc;
@@ -107,12 +180,10 @@ void Ui::onShortPress() {
         if (pickList_.empty()) return;
         // cursor 0..N-1 = device index, N = "Cancel"
         pickerCursor_ = blogic::nextPickerCursor(pickerCursor_, (int)pickList_.size());
-        forceFullRedraw_ = true;     // redraw rows so cursor is visible
         return;
     }
-    // Cycle STATS -> GPS -> STORAGE -> STATS
+    // Cycle STATS -> GPS -> STORAGE -> DOSE -> STATS
     screen_ = (Screen)blogic::nextScreen((int)screen_, SCREEN_NORMAL_COUNT);
-    forceFullRedraw_ = true;
 }
 
 void Ui::onLongPress() {
@@ -123,7 +194,6 @@ void Ui::onLongPress() {
         case SCREEN_GPS:
             // Long-press on GPS advances screen (same as short-press).
             screen_ = (Screen)blogic::nextScreen((int)screen_, SCREEN_NORMAL_COUNT);
-            forceFullRedraw_ = true;
             break;
         case SCREEN_STORAGE:
             // Long-press on STORAGE triggers an immediate Wi-Fi sync,
@@ -169,35 +239,10 @@ void Ui::setRadiaState(RadiaCode::State s, const String& addr) {
 }
 
 void Ui::enterPicker(const std::vector<RadiaCode::ScanResult>& results) {
-    // Decide if anything visible actually changed -- only redraw on real change
-    // to avoid flicker. Address membership change OR significant RSSI delta.
-    bool changed = (results.size() != pickList_.size());
-    if (!changed) {
-        for (size_t i = 0; i < results.size(); ++i) {
-            // Match by address (order may differ between snapshots).
-            const auto& a = results[i];
-            bool found = false;
-            for (const auto& b : pickList_) {
-                if (a.address == b.address) {
-                    if (a.name != b.name ||
-                        a.likelyMatch != b.likelyMatch ||
-                        std::abs(a.rssi - b.rssi) > 8) {
-                        changed = true;
-                    }
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) { changed = true; break; }
-        }
-    }
     pickList_ = results;
     if (screen_ != SCREEN_PICKER) {
         pickerCursor_ = 0;
         screen_ = SCREEN_PICKER;
-        forceFullRedraw_ = true;
-    } else if (changed) {
-        forceFullRedraw_ = true;
     }
     // pickList_.size() entries + 1 Cancel row, so max valid cursor = size().
     if (pickerCursor_ > (int)pickList_.size()) pickerCursor_ = (int)pickList_.size();
@@ -207,32 +252,25 @@ void Ui::enterPicker(const std::vector<RadiaCode::ScanResult>& results) {
 void Ui::field(int idx, int x, int y, int w, int h,
                const char* str, uint16_t fg, uint16_t bg, uint8_t size) {
     if (idx < 0 || idx >= MAX_FIELDS) return;
-    String s(str);
-    if (!forceFullRedraw_ &&
-        prevText_[idx] == s && prevFg_[idx] == fg && prevSize_[idx] == size) {
-        return; // unchanged: skip entirely (no flicker)
-    }
     tft.fillRect(x, y, w, h, bg);
     tft.setTextColor(fg, bg);
     tft.setTextSize(size);
     tft.setCursor(x, y);
     tft.print(str);
-    prevText_[idx] = s;
-    prevFg_[idx]   = fg;
-    prevSize_[idx] = size;
 }
 
-// ---------------------------------------------------------------------------
-void Ui::tick() {
+void Ui::tick(uint32_t event, uint32_t when, int type) {
+    Image* next = pool;
+    if (worker && xQueueReceive(available, &next, 0) != pdTRUE) return;
+    next->started = micros();
+    next->when = when;
+    next->event = event;
+    next->screen = screen_;
+    next->type = type;
+    next->clear();
+    tft.frame = next;
     if (lastReading_.valid && millis() - lastReading_.timestampMs > 5000)
         lastReading_.valid = false;
-    if (screen_ != lastDrawnScreen_) {
-        tft.fillScreen(COL_BG);
-        for (int i = 0; i < MAX_FIELDS; ++i) prevText_[i] = "";
-        forceFullRedraw_ = true;
-        lastDrawnScreen_ = screen_;
-    }
-
     renderHeader();
     switch (screen_) {
         case SCREEN_STATS:   renderStats();   break;
@@ -242,7 +280,9 @@ void Ui::tick() {
         case SCREEN_PICKER:  renderPicker();  break;
         default: break;
     }
-    forceFullRedraw_ = false;
+    next->composed = micros();
+    if (worker) xQueueSend(ready, &next, portMAX_DELAY);
+    else present(next, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -252,9 +292,7 @@ void Ui::tick() {
 //   [80..134] battery      "BAT 87%"
 //   [138..159] rec dot     filled red circle if recording
 void Ui::renderHeader() {
-    if (forceFullRedraw_) {
-        tft.fillRect(0, 0, cfg::TFT_W, HEADER_H, COL_HEADER);
-    }
+    tft.fillRect(0, 0, cfg::TFT_W, HEADER_H, COL_HEADER);
 
     field(0, 2, 2, 30, 8,
           stateName(rcState_), stateColor(rcState_), COL_HEADER, 1);
@@ -278,12 +316,10 @@ void Ui::renderHeader() {
     // Recording dot: always draw the circle so the position is always visible.
     // Filled red = recording; dim outline = idle.
     const bool rec = store_ && store_->isRecording();
-    static bool prevRec = false;
-    if (forceFullRedraw_ || rec != prevRec) {
+    {
         tft.fillRect(140, 1, 18, 10, COL_HEADER);
         if (rec) tft.fillCircle(149, 6, 4, COL_RED);
         else     tft.drawCircle(149, 6, 4, COL_DIM);
-        prevRec = rec;
     }
 }
 
@@ -436,9 +472,6 @@ void Ui::renderStorage() {
     // unambiguous message so the user knows recording is disabled and the
     // device needs a power cycle. No half-measures.
     if (store_->storageFailed() || store_->recoveryOnly()) {
-        if (forceFullRedraw_) {
-            tft.fillRect(0, HEADER_H, cfg::TFT_W, cfg::TFT_H - HEADER_H, COL_BG);
-        }
         field(28, 4, 14, 156, 8, "STORAGE RECOVERY", COL_RED, COL_BG, 1);
         field(29, 4, 26, 156, 8, "Preserve data", COL_AMBER, COL_BG, 1);
         field(30, 4, 40, 156, 8, "Check serial DIAG", COL_FG, COL_BG, 1);
@@ -488,16 +521,14 @@ void Ui::renderStorage() {
              (unsigned long)(total / 1024));
     field(34, 4, 38, 156, 8, buf, COL_DIM, COL_BG, 1);
 
-    // Bar drawing: only redraw when percentage rounded changed
-    static int prevPct = -1;
-    if (forceFullRedraw_ || pct != prevPct) {
+    // Disk usage bar
+    {
         const int barX = 4, barY = 50, barW = cfg::TFT_W - 8, barH = 6;
         tft.drawRect(barX, barY, barW, barH, COL_DIM);
         tft.fillRect(barX + 1, barY + 1, barW - 2, barH - 2, COL_BG);
         const int fill = (barW - 2) * pct / 100;
         tft.fillRect(barX + 1, barY + 1, fill, barH - 2,
                      pct > 85 ? COL_RED : (pct > 60 ? COL_AMBER : COL_GREEN));
-        prevPct = pct;
     }
 
 
@@ -583,8 +614,7 @@ void Ui::renderStorage() {
         }
     }
     field(36, 4, 64, 156, 8, wifiBuf, wifiCol, COL_BG, 1);
-    // Hold-to-sync hint. Cleared with a blank field when Wi-Fi is disabled
-    // so a previous force-full-redraw doesn't leave stale text.
+    // Hold-to-sync hint.
     // v2.3: while the battery gate is closed a poke cannot do anything, so the
     // hint changes to the action that actually unblocks the uploader.
     if (wifi_ && wifi_->enabled()) {
@@ -637,8 +667,8 @@ void Ui::renderDose() {
     field(12, 4,  24, 90, 24, val,  COL_GREEN, COL_BG, 3);
     field(13, 96, 32, 30,  8, unit, COL_DIM,   COL_BG, 1);
 
-    // Separator line (draw once on full redraw) ------------------------------
-    if (forceFullRedraw_) {
+    // Separator line
+    {
         tft.drawFastHLine(4, 50, 152, COL_DIM);
     }
 
@@ -662,7 +692,6 @@ void Ui::renderDose() {
 // advertisers sorted by signal strength. Likely RadiaCode matches (name or
 // service UUID) are prefixed with '*' in green.
 void Ui::renderPicker() {
-    if (!forceFullRedraw_) return;       // only redraw on real changes
     tft.fillRect(0, HEADER_H, cfg::TFT_W, cfg::TFT_H - HEADER_H, COL_BG);
 
     if (pickList_.empty()) {
@@ -676,7 +705,8 @@ void Ui::renderPicker() {
     }
 
     // Build sorted view (descending RSSI, likely matches first within tie).
-    std::vector<int> order(pickList_.size());
+    auto& order = pickerOrder_;
+    order.resize(pickList_.size());
     for (size_t i = 0; i < pickList_.size(); ++i) order[i] = (int)i;
     std::sort(order.begin(), order.end(), [&](int a, int b){
         const auto& ra = pickList_[a];
@@ -684,7 +714,6 @@ void Ui::renderPicker() {
         if (ra.likelyMatch != rb.likelyMatch) return ra.likelyMatch && !rb.likelyMatch;
         return ra.rssi > rb.rssi;
     });
-    pickerOrder_ = order;   // remember mapping so onLongPress picks correct entry
 
     const int rowH = 12;
     const int total = (int)pickList_.size() + 1;       // +1 for Cancel
@@ -717,19 +746,19 @@ void Ui::renderPicker() {
                 snprintf(tmp, sizeof(tmp), "?%s", tail.c_str());
                 snprintf(label, sizeof(label), "%-16.16s", tmp);
             }
-            const uint16_t fg = r.likelyMatch ? COL_GREEN : 0xFFFF;
+            const uint16_t fg = r.likelyMatch ? COL_GREEN : COL_FG;
             const char marker = r.likelyMatch ? '*' : (selected ? '>' : ' ');
             snprintf(line, sizeof(line), "%c%s", marker, label);
             tft.setTextColor(fg, bg);
             tft.setCursor(2, y + 2); tft.print(line);
             // RSSI right-aligned
             char rs[8]; snprintf(rs, sizeof(rs), "%4d", r.rssi);
-            tft.setTextColor(0xFFFF, bg);
+            tft.setTextColor(COL_FG, bg);
             tft.setCursor(cfg::TFT_W - 26, y + 2); tft.print(rs);
         } else {
             snprintf(line, sizeof(line), "%c [Cancel]",
                      selected ? '>' : ' ');
-            tft.setTextColor(0xFFFF, bg);
+            tft.setTextColor(COL_FG, bg);
             tft.setCursor(2, y + 2); tft.print(line);
         }
     }
