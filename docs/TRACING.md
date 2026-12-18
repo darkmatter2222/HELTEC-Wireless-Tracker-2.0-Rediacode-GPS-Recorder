@@ -1,9 +1,9 @@
 # Follow one failure from the tracker to the API
 
-> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](CAR_DEPLOY.md). Stay on this branch for rc4. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Verify the existing file-v1 API first. RC4 needs no service change. Use the non-destructive car monitor for the field unit.
+> **Firmware 3.0.0 · main** · [Release notes](releases/v3.0.0.md) · [Car deployment and acceptance](CAR_DEPLOY.md). Vehicle qualification remains open. For field units the runbook supersedes older branch, flash and destructive test instructions below.
 
 
-This guide applies to 3.0-rc4. Keep the original device powered. Capture evidence before restarting, clearing logs, changing networks or requesting another sync.
+This guide applies to 3.0.0. Keep the original device powered. Capture evidence before restarting, clearing logs, changing networks or requesting another sync.
 
 ## In the field
 

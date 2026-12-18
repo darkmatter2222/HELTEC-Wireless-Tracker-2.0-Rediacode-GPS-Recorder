@@ -1,0 +1,22 @@
+name: Publish tracker v3.0.0
+on:
+  push:
+    branches: [main]
+    paths: ['docs/releases/v3.0.0.md']
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'darkmatter2222/HELTEC-Wireless-Tracker-2.0-Rediacode-GPS-Recorder' && github.event.before == 'c8aeae3106ee2dad649cbde6c6093175dcfedd16'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Publish source release at the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/contents/docs/releases/v3.0.0.md?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' > notes.md
+          grep -q '^## Upgrade from 2.4' notes.md
+          gh release create v3.0.0 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest --title 'v3.0.0 — Resumable uploads and buffered display' --notes-file notes.md
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = v3.0.0

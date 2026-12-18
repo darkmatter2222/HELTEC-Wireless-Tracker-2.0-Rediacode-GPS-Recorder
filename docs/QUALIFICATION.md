@@ -1,13 +1,13 @@
-# Tracker V2 · 3.0-rc4 qualification
+# Tracker V2 · 3.0.0 qualification
 
-> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](CAR_DEPLOY.md). Stay on this branch for rc4. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Verify the existing file-v1 API first. RC4 needs no service change. Use the non-destructive car monitor for the field unit.
+> **Firmware 3.0.0 · main** · [Release notes](releases/v3.0.0.md) · [Car deployment and acceptance](CAR_DEPLOY.md). Vehicle qualification remains open. For field units the runbook supersedes older branch, flash and destructive test instructions below.
 
 
 Read [Trace a failure](TRACING.md) before a field run. The runner keeps private ELF symbols in its ignored output directory. Never upload that directory publicly. Install Node 20+ for the optional viewer trace checks.
 
-Continue on `feature/lock-resilient-uploader`. Keep it unmerged until the physical checks below have evidence. Record the commit, board revision, RadiaCode model, build configuration without secrets, test counts and any skipped checks. Host success alone cannot approve a field recorder.
+Use the v3.0.0 source on main. Keep the device on the bench pending physical qualification. Record the commit, board revision, RadiaCode model, build configuration without secrets, test counts and any skipped checks. Host success alone cannot approve a field recorder.
 
-## RC4 display and input
+## V2 display and input
 
 V2 uses HSPI at 16 MHz on the existing pins. The loop composes into a free packed frame. A separate task sends changed regions in eight-row bands and retains the last completed image for comparison. Three fixed images and a transfer buffer cost about 22 KB. Inspect minimum heap and largest allocation during TLS uploads. V1.2 keeps software SPI and is outside V2 qualification.
 

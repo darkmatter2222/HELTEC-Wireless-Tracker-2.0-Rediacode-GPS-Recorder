@@ -1,6 +1,6 @@
-# Deploy and verify the car tracker · 3.0-rc4
+# Deploy and verify the car tracker · 3.0.0
 
-Use only `feature/lock-resilient-uploader`. This branch contains the earlier two session branches, the lock fix and this release candidate. Keep main and the previous branches unchanged. This runbook supersedes historical deployment, session-branch and device test instructions for this deployment. Do not start a new branch, modify production data by hand or commit local evidence.
+Use the v3.0.0 release commit from main. This runbook supersedes historical deployment, session-branch and device test instructions for this deployment. Do not start a new branch, modify production data by hand or commit local evidence.
 
 ## Acceptance criteria
 
@@ -29,7 +29,7 @@ Use Python 3.11 or 3.12, Node 20+ and a working native GCC toolchain on PATH. Ch
 
 ## 2. Verify the existing service before the board
 
-- RC4 uses the same file-v1 API as RC3. Leave the running service and database unchanged. Inspect the previous local evidence for the unexplained RC3 failed count. Match the boot, cycle, association or HTTP trace and removal result. Report an unknown cause as inconclusive.
+- Verify the existing file-v1 service. For a 2.4 upgrade, arrange the API upgrade before board qualification. Inspect the previous local evidence for the unexplained RC3 failed count. Match the boot, cycle, association or HTTP trace and removal result. Report an unknown cause as inconclusive.
 - Confirm previously exposed credentials were rotated without printing secrets. Inspect proxy controls privately. A public health response alone cannot establish access to ingest, archives or administrative routes. Flag missing protection and hold remote testing if unsafe. Do not modify network access or credentials during qualification.
 - Set `$Lan` to the configured home INGEST_URL with only the trailing `/ingest/csv` removed. Keep the path prefix if present. Set `$Remote` similarly from INGEST_URL2 if enabled. Inspect configuration locally without echoing credentials. Both routes must reach the same MongoDB. Confirm home is a reachable 2.4 GHz network and its profile is enabled. Use TLS on the hotspot and prefer TLS on LAN. Plain HTTP trusts the local network and cannot prevent forged receipts.
 - Run the health and cursor probe from a machine with route access. For an authenticated HTTPS endpoint set `TRACKER_CHECK_USER` and `TRACKER_CHECK_PASS` in the test process only. Remove them before a plain HTTP check. Never send basic auth over HTTP. The probe writes no sample rows. Compare returned source to the first 16 hex digits of the deployed Python file's SHA-256. The proxy must pass all X-Tracker-*, X-File-* and X-Request-ID headers, allow the POST route and forward GET /delivery/<digest>.

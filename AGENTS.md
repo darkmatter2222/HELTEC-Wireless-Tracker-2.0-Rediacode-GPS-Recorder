@@ -1,9 +1,9 @@
 # Heltec Tracker — Agent Operating Instructions
 
-> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](docs/CAR_DEPLOY.md). Stay on this branch for rc4. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Verify the existing file-v1 API first. RC4 needs no service change. Use the non-destructive car monitor for the field unit.
+> **Firmware 3.0.0 · main** · [Release notes](docs/releases/v3.0.0.md) · [Car deployment and acceptance](docs/CAR_DEPLOY.md). Vehicle qualification remains open. For field units the runbook supersedes older branch, flash and destructive test instructions below.
 
 
-> **3.0-rc4 · hardware pending** · Use the car runbook above. Retain the RC3 baseline and keep all raw evidence private. Confirm display transfers, physical navigation, unattended home and phone delivery, interrupted transfer recovery and extended operation before any car release.
+> **3.0.0 · hardware pending** · Use the car runbook above. Retain the RC3 baseline and keep all raw evidence private. Confirm display transfers, physical navigation, unattended home and phone delivery, interrupted transfer recovery and extended operation before any car release.
 
 > **3.0-rc3 · bench qualification 2026-12-17: PARTIAL PASS** · Report: `qualification/final-20261217/REPORT.md` (force-added — `/qualification/` is gitignored; evidence dirs and console logs stay local). Phase 6 (movement + hotspot) and the remote DuckDNS preflight are PENDING; **do not deploy to the car** until the latency finding (pollMax 59-64 ms > 30 ms gate, dispatchMax 106-212 ms > 100 ms gate; root cause = software bit-bang SPI full redraw in `src/ui.cpp`) is dispositioned. [Trace a failure](docs/TRACING.md) — Read the [V3 qualification and handoff](docs/QUALIFICATION.md) before flashing. Back up sessions and deploy the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
 

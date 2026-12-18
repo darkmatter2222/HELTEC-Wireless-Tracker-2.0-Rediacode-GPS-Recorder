@@ -4,13 +4,13 @@
 
 # Heltec Wireless Tracker 2.0 — RadiaCode GPS Field Logger & Personal Radiation Data Platform
 
-> **Active branch** · `feature/lock-resilient-uploader` · [Car deployment and acceptance](docs/CAR_DEPLOY.md). Stay on this branch for rc4. This overrides the historical branch creation and hardware test workflow below. Keep the prior session branches and main untouched. Verify the existing file-v1 API first. RC4 needs no service change. Use the non-destructive car monitor for the field unit.
+> **Firmware 3.0.0 · main** · [Release notes](docs/releases/v3.0.0.md) · [Car deployment and acceptance](docs/CAR_DEPLOY.md). Vehicle qualification remains open. For field units the runbook supersedes older branch, flash and destructive test instructions below.
 
 
-> **3.0-rc4 · hardware qualification pending** · [Trace a failure](docs/TRACING.md) — Read the [V3 qualification and handoff](docs/QUALIFICATION.md) before flashing. Back up sessions and verify the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
+> **3.0.0 · hardware qualification pending** · [Trace a failure](docs/TRACING.md) — Read the [V3 qualification and handoff](docs/QUALIFICATION.md) before flashing. Back up sessions and verify the receipt-capable API first. These instructions supersede older guidance about deleting after any 2xx, automatic storage cleanup and home-first retries. The input, BLE and recording workers use separate queues or tasks. Run `python scripts/qualify.py --trials 100000` and record physical checks separately.
 
 
-[![Firmware](https://img.shields.io/badge/firmware-v3.0--rc4-brightgreen?logo=cplusplus&logoColor=white)](src/config.h)
+[![Firmware](https://img.shields.io/badge/firmware-v3.0.0-brightgreen?logo=cplusplus&logoColor=white)](src/config.h)
 [![Platform](https://img.shields.io/badge/ESP32--S3-blue?logo=espressif&logoColor=white)](https://www.espressif.com/en/products/socs/esp32-s3)
 [![PlatformIO](https://img.shields.io/badge/PlatformIO-build-orange?logo=platformio&logoColor=white)](https://platformio.org/)
 [![RadiaCode](https://img.shields.io/badge/RadiaCode-RC--102%20%7C%20RC--110-purple?logo=bluetooth&logoColor=white)](https://radiacode.com)
@@ -464,7 +464,7 @@ Power on
                                     └──► drop   ▼
                                          sample  Wi-Fi in range?
                                                  └─Yes─► POST /ingest/csv
-                                                         delete uploaded file
+                                                         verify file receipt before deletion
                                                  └─No──► queue on flash
 ```
 
@@ -540,10 +540,10 @@ preventing false straight lines across gaps in coverage.
 ## API Reference
 
 Branded **Radiological Map Ingest API** (`api/vega-tracker-ingest/`, container
-`vega-tracker-ingest`). Current API version: **0.9.2** — see `API_VERSION` in
+`vega-tracker-ingest`). Current API version: **0.10.0** — see `API_VERSION` in
 [tracker_ingest_api.py](api/vega-tracker-ingest/tracker_ingest_api.py) and the live
 `GET /info` response. Direct LAN access is `http://YOUR_SERVER_IP:8030`; through the
-public proxy it is `https://susmannet.duckdns.org/api` (HTTP Basic Auth).
+public proxy use your HTTPS base and verify authentication before enabling access.
 
 ### Core
 
@@ -555,7 +555,8 @@ public proxy it is `https://susmannet.duckdns.org/api` (HTTP Basic Auth).
 | GET | `/sessions/{id}` | Session detail (`?limit=` 5000, `?skip=`) |
 | GET | `/sessions/area` | Samples inside a bbox grouped by session — `?min_lat&max_lat&min_lng&max_lng`, uses the `2dsphere` index |
 | GET | `/sessions/{id}/uploads` | Per-session upload audit log (rows/bytes/firmware per cycle), `?limit=` 100 |
-| POST | `/ingest/csv` | Upload one session CSV — insert-or-skip (firmware calls this every 60 s) |
+| POST | `/ingest/csv` | Receive a file-v1 probe or CSV chunk and return the matching receipt on success |
+| GET | `/delivery/{digest}` | Verify archived bytes and report row and review counts |
 | POST | `/ingest/csv-merge` | Same, but UPSERT-MERGE on `{sessionId, timestampMs}`: new columns are `$set` onto existing docs; identity fields never overwritten |
 
 ### Data Management
@@ -631,27 +632,9 @@ or specific month going back 3 years) and automatically packages multi-file expo
 
 ## Testing
 
-### The go-forward gate (mandatory)
+### Release checks
 
-Every change to this repo runs the full gate **in the same session that made the
-change** — never deferred to a later session. A turn is only finished when steps
-1–4 are green and the totals below still match.
-
-| # | Command | Expected |
-|---|---------|----------|
-| 1 | `pio test -e native` | `238 test cases: 238 succeeded` across 17 suites |
-| 2 | `pio run -e heltec_tracker_v2` *(only if any `src/` file changed)* | `SUCCESS` — RAM ≈ 16.9 %, Flash ≈ 60.5 % |
-| 3 | `pio run -e heltec_tracker_v2 -t upload --upload-port COM3` | `Hard resetting via RTS pin...` |
-| 4 | `python scripts\test_device.py --port COM3` | **0 failed** out of 51 records |
-| 5 | `python scripts\test_api_ingest.py` + `python scripts\test_api_recompute.py` *(if `api/` changed)* | both exit 0 |
-| 6 | `python scripts\render_screens.py` *(if a screen layout changed)* | `Done — 6 PNG files in docs/screens/` |
-
-Two extra API smoke tests hit the live server (no Docker rebuild needed):
-
-```bash
-python scripts/test_api_ingest.py       # POST /ingest/csv round trip + deviceId derivation
-python scripts/test_api_recompute.py    # POST /admin/recompute-sessions ordering
-```
+Run `python scripts/qualify.py --trials 1000000` using the [qualification guide](docs/QUALIFICATION.md). It runs native, isolated API and serial tests, the viewer checks with Node 20+, and a V2 build. A host pass leaves device qualification open. Follow the [car runbook](docs/CAR_DEPLOY.md) for real hardware. Reserve disruptive legacy tests for expendable lab units.
 
 **Windows prerequisite** — the native env calls `gcc`/`g++`/`ar`, which are not on
 `PATH` by default. With VS Build Tools 2022 installed, create three one-line `.bat`
